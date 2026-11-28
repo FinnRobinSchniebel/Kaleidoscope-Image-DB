@@ -44,9 +44,9 @@ func autoTag(userID bson.ObjectID, set *imageset.ImageSetMongo, sourceName strin
 
 // ProcessSourceTags is the imageset.AutoTagger.ProcessSourceTags implementation.
 // It also recomputes system-computed tags (Lost Media, Untracked - see
-// system_tags.go) against set's current Sources on every call, not just
-// when fetched contains something new, so callers never need a separate
-// call to keep those in sync after a source-tag fetch.
+// system_tags.go) against set's current sources and images on every call,
+// not just when fetched contains something new, so callers never need a
+// separate call to keep those in sync after a source-tag fetch.
 //
 // On error, the count writes that already succeeded are reversed and set is
 // restored to its state before the call. On success the returned change holds

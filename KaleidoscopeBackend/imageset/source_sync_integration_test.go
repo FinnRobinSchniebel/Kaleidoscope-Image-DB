@@ -183,7 +183,7 @@ func TestSourceWritersUpdateEverySet(t *testing.T) {
 		})
 	}
 
-	//each write recomputes the system tags only when it flips SourceMissing
+	//each write recomputes the system tags only when it changes SourceMissing or Untracked
 	expectRecomputed := func(write string, want int) {
 
 		t.Helper()
@@ -468,14 +468,19 @@ func TestMetadataUpdateHoldsHeldCopies(t *testing.T) {
 
 func TestSyncWritesClearUntracked(t *testing.T) {
 
-	useTestDatabase(t, fakeTagger{})
-	free, pending, gone := bson.NewObjectID(), bson.NewObjectID(), bson.NewObjectID()
+	recomputed := 0
+	useTestDatabase(t, fakeTagger{onRecompute: func() { recomputed++ }})
+	free, pending, gone, lost := bson.NewObjectID(), bson.NewObjectID(), bson.NewObjectID(), bson.NewObjectID()
 	date := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
 	withCopy := func(id bson.ObjectID, sourceID string, state ImageChangeState) ImageSetMongo {
 		src := SourceInfo{Name: "pixiv", SourceID: sourceID, Title: "Art", Date: date, LastChecked: date, ImageChangeState: state, Untracked: true}
 		return ImageSetMongo{ID: id, KscopeUserId: "user1", Title: "Art", Sources: []SourceInfo{src}}
 	}
-	insertSets(t, withCopy(free, "1", ImageChangeNone), withCopy(pending, "1", ImageChangePending), withCopy(gone, "2", ImageChangeNone))
+
+	//already missing and flagged, as the post-sync sweep will leave a copy
+	lostSet := withCopy(lost, "3", ImageChangeNone)
+	lostSet.Sources[0].SourceMissing = true
+	insertSets(t, withCopy(free, "1", ImageChangeNone), withCopy(pending, "1", ImageChangePending), withCopy(gone, "2", ImageChangeNone), lostSet)
 
 	//the stored data again, so only the flag can change
 	results, err := ApplySourceUpdate(context.Background(), "user1", SourceInfo{Name: "pixiv", SourceID: "1", Title: "Art", Date: date}, nil, time.Now())
@@ -505,6 +510,20 @@ func TestSyncWritesClearUntracked(t *testing.T) {
 
 	if src := loadSet(t, gone).Sources[0]; src.Untracked || !src.SourceMissing {
 		t.Errorf("missing copy %+v: want it tracked and missing", src)
+	}
+
+	recomputed = 0
+	results, err = MarkSourceMissing(context.Background(), "user1", "pixiv", "3", time.Now())
+	if err != nil || len(results) != 1 {
+		t.Fatalf("%+v, %v; want one result", results, err)
+	}
+
+	if r := results[0]; r.Err != nil || r.Changed || recomputed != 1 {
+		t.Errorf("missing, flagged copy: %+v, system tags recomputed %d times; want unchanged with one recompute for the cleared flag", r, recomputed)
+	}
+
+	if src := loadSet(t, lost).Sources[0]; src.Untracked || !src.SourceMissing {
+		t.Errorf("missing, flagged copy %+v: want it tracked and missing", src)
 	}
 }
 

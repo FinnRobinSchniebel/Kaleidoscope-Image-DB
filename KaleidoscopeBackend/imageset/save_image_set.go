@@ -29,8 +29,9 @@ type AutoTagger interface {
 	// was created or synced: source tags from sources, AutoTags from tags.
 	RecordDeletion(userID string, sources []SourceInfo, tags []string) error
 	// RecomputeSystemTags reconciles set's computed tags (e.g. Lost Media,
-	// Untracked) against its current Sources, mutating AutoTags/Tags in
-	// place. Does not persist set - callers own the eventual save.
+	// Untracked) against its current sources and images, mutating
+	// AutoTags/Tags in place. Does not persist set - callers own the eventual
+	// save.
 	RecomputeSystemTags(userID string, set *ImageSetMongo) (TagCountChange, error)
 	// UndoTagCounts reverses the counts in change, for a caller whose write
 	// of the set failed after ProcessSourceTags, RecomputeSystemTags or

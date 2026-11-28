@@ -293,7 +293,8 @@ func applySourceMetadataAndTags(set *ImageSetMongo, index int, newSrc SourceInfo
 
 	fields = applySourceMetadata(set, index, newSrc)
 
-	// Must precede ProcessSourceTags: its system-tag recompute reads SourceMissing.
+	// Must precede ProcessSourceTags: its system-tag recompute reads
+	// SourceMissing and Untracked.
 	set.Sources[index].LastChecked = checkedAt
 	set.Sources[index].SourceMissing = false
 	set.Sources[index].Untracked = false
@@ -363,7 +364,7 @@ func markSourcePendingImageChangeInSet(set *ImageSetMongo, index int, checkedAt 
 	}
 
 	userID := set.KscopeUserId
-	wasMissing := set.Sources[index].SourceMissing
+	before := set.Sources[index]
 	set.Sources[index].ImageChangeState = ImageChangePending
 	set.Sources[index].SourceMissing = false
 	set.Sources[index].LastChecked = checkedAt
@@ -375,7 +376,7 @@ func markSourcePendingImageChangeInSet(set *ImageSetMongo, index int, checkedAt 
 		p + "last_checked":       checkedAt,
 	}
 
-	if err := updateSourceFieldsWithTags(set, index, ImageChangeNone, fields, wasMissing); err != nil {
+	if err := updateSourceFieldsAndSystemTags(set, index, before, ImageChangeNone, fields); err != nil {
 		return SourceWriteResult{SetID: set.ID, Kind: SourcePendingFlip, Err: err}
 	}
 
@@ -415,8 +416,8 @@ func MarkSourceMissing(ctx context.Context, userID, name, sourceID string, check
 // set.Sources[index]. The caller holds the user's set lock.
 func markSourceMissingInSet(set *ImageSetMongo, index int, checkedAt time.Time) SourceWriteResult {
 
-	wasMissing := set.Sources[index].SourceMissing
-	stateRead := set.Sources[index].ImageChangeState
+	before := set.Sources[index]
+	stateRead := before.ImageChangeState
 	set.Sources[index].SourceMissing = true
 	set.Sources[index].ImageChangeState = ImageChangeNone
 	set.Sources[index].LastChecked = checkedAt
@@ -430,20 +431,23 @@ func markSourceMissingInSet(set *ImageSetMongo, index int, checkedAt time.Time) 
 		p + "untracked":          false,
 	}
 
-	if err := updateSourceFieldsWithTags(set, index, stateRead, fields, !wasMissing); err != nil {
+	if err := updateSourceFieldsAndSystemTags(set, index, before, stateRead, fields); err != nil {
 		return SourceWriteResult{SetID: set.ID, Kind: SourceMissingMark, Err: err}
 	}
-	return SourceWriteResult{SetID: set.ID, Kind: SourceMissingMark, Changed: !wasMissing}
+	return SourceWriteResult{SetID: set.ID, Kind: SourceMissingMark, Changed: !before.SourceMissing}
 }
 
-// updateSourceFieldsWithTags writes fields to the copy at set.Sources[index]
-// through updateSourceFields, guarded on stateRead. With recomputeTags, the set's
-// system tags are recomputed first and written in the same update, and a failed
-// write undoes their counts. The caller holds the user's set lock.
-func updateSourceFieldsWithTags(set *ImageSetMongo, index int, stateRead ImageChangeState, fields bson.M, recomputeTags bool) error {
+// updateSourceFieldsAndSystemTags writes fields to the copy at
+// set.Sources[index] through updateSourceFields, guarded on stateRead. When the
+// copy's SourceMissing or Untracked differs from before, the set's system tags
+// are recomputed first and written in the same update, and a failed write
+// undoes their counts. The caller holds the user's set lock.
+func updateSourceFieldsAndSystemTags(set *ImageSetMongo, index int, before SourceInfo, stateRead ImageChangeState, fields bson.M) error {
 
 	var counted TagCountChange
-	if recomputeTags {
+	after := set.Sources[index]
+	if before.SourceMissing != after.SourceMissing || before.Untracked != after.Untracked {
+
 		var err error
 		if counted, err = Tagger.RecomputeSystemTags(set.KscopeUserId, set); err != nil {
 			return fmt.Errorf("computing system tags: %w", err)

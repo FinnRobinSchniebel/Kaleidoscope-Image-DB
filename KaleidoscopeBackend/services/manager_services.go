@@ -461,8 +461,9 @@ func (s *Scheduler) RegisterProvider(p ServiceProvider) {
 
 // RestoreAllSchedules re-registers every user's rotation membership and
 // periodic sync job for every registered provider, from what's stored in the
-// database. Call once at startup after Start.
-func (s *Scheduler) RestoreAllSchedules() {
+// database. Call once at startup after Start. It returns the providers whose
+// stored users couldn't be read, so their registrations are unknown.
+func (s *Scheduler) RestoreAllSchedules() (failed []string) {
 	s.mu.RLock()
 	ps := make([]ServiceProvider, 0, len(s.providers))
 	for _, p := range s.providers {
@@ -474,6 +475,7 @@ func (s *Scheduler) RestoreAllSchedules() {
 		docs, err := GetAllUsersWithService(p.Name())
 		if err != nil {
 			fmt.Printf("ERROR: Services: could not restore schedules for %s: %v\n", p.Name(), err)
+			failed = append(failed, p.Name())
 			continue
 		}
 		for _, doc := range docs {
@@ -485,6 +487,7 @@ func (s *Scheduler) RestoreAllSchedules() {
 		}
 		fmt.Printf("Services: restored schedules for %d user(s) on %s\n", len(docs), p.Name())
 	}
+	return failed
 }
 
 // applySchedule (re)registers userId's periodic sync job for p's service from

@@ -41,10 +41,11 @@ func EnsureIndexes(ctx context.Context) error {
 	return err
 }
 
-// updateSourceFields only writes if Sources[index] still holds the same
-// source (by name and source_id) with its image-change state still stateRead,
-// so a shifted array can't redirect the write and a decision made since isn't
-// overwritten. Keys in fields are full paths, e.g. "sources.2.last_checked". A
+// updateSourceFields writes fields in one update that only lands if
+// Sources[index] still holds the same source (by name and source_id) with its
+// image-change state still stateRead; otherwise it returns an error. The caller
+// holds the user's set lock, so the check is a backstop against a writer that
+// doesn't. Keys in fields are full paths, e.g. "sources.2.last_checked". A
 // write that includes "tags" refreshes the owner's Untagged count afterwards.
 func updateSourceFields(set *ImageSetMongo, index int, stateRead ImageChangeState, fields bson.M) error {
 	src := set.Sources[index]

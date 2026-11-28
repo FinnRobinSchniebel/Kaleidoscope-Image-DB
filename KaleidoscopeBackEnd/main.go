@@ -157,7 +157,11 @@ func ConnectDB() {
 func StartServices() {
 	services.DefaultScheduler.RegisterProvider(&services.PixivProvider{})
 	services.DefaultScheduler.Start()
-	services.DefaultScheduler.RestoreAllSchedules()
+	failed := services.DefaultScheduler.RestoreAllSchedules()
+
+	if err := tagging.RepairUntrackedAfterRestore(failed); err != nil {
+		log.Printf("------ Warning: repairing Untracked tags after the restore: %s ------", err)
+	}
 }
 
 func StartAPI() {
