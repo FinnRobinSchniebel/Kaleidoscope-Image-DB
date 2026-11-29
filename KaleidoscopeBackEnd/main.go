@@ -33,6 +33,7 @@ const SessionDbName = "Sessions"
 const sourceTagsDbName = "SourceTags"
 const autoTagsDbName = "AutoTags"
 const servicesDbName = "services"
+const registrationsDbName = "serviceRegistrations"
 const notificationDbName = "notifications"
 
 const LowResPathAppend = "low/"
@@ -132,6 +133,7 @@ func ConnectDB() {
 	tagging.SourceTagsDB = db.Collection(sourceTagsDbName)
 	tagging.AutoTagsDB = db.Collection(autoTagsDbName)
 	services.ServicesDb = db.Collection(servicesDbName)
+	services.RegistrationsDb = db.Collection(registrationsDbName)
 	notification.Collection = db.Collection(notificationDbName)
 	imageset.LowResPathAppend = LowResPathAppend
 	imageset.Tagger = tagging.AutoTagFunc{}
@@ -147,6 +149,9 @@ func ConnectDB() {
 	if err := notification.EnsureIndexes(context.Background()); err != nil {
 		log.Fatal(err)
 	}
+	if err := services.EnsureIndexes(context.Background()); err != nil {
+		log.Fatal(err)
+	}
 
 	log.Print("Connected, no issues ---------------------")
 
@@ -157,11 +162,7 @@ func ConnectDB() {
 func StartServices() {
 	services.DefaultScheduler.RegisterProvider(&services.PixivProvider{})
 	services.DefaultScheduler.Start()
-	failed := services.DefaultScheduler.RestoreAllSchedules()
-
-	if err := tagging.RepairUntrackedAfterRestore(failed); err != nil {
-		log.Printf("------ Warning: repairing Untracked tags after the restore: %s ------", err)
-	}
+	services.DefaultScheduler.RestoreAllSchedules()
 }
 
 func StartAPI() {

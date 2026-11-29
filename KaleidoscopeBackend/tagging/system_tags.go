@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"maps"
 	"slices"
 
@@ -12,17 +11,14 @@ import (
 	"Kaleidoscopedb/Backend/KaleidoscopeBackend/services"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 // RegistrationHookFunc implements services.RegistrationListener, keeping the
 // Untracked system tag in sync with service connect/disconnect.
 type RegistrationHookFunc struct{}
 
-func (RegistrationHookFunc) OnServiceRegistrationChanged(userId, serviceName string) {
-	if err := RecomputeUntrackedForService(userId, serviceName); err != nil {
-		log.Printf("------ Warning: recomputing Untracked tag for user [%s] service [%s]: %s ------", userId, serviceName, err)
-	}
+func (RegistrationHookFunc) OnServiceRegistrationChanged(userId, serviceName string) error {
+	return RecomputeUntrackedForService(userId, serviceName)
 }
 
 // SystemTagProvisionerFunc implements authutil.SystemTagProvisioner,
@@ -204,42 +200,15 @@ func refreshUntaggedCount(userID bson.ObjectID) error {
 }
 
 // RecomputeUntrackedForService re-evaluates the Untracked system tag on every
-// image set owned by userID that has a source named serviceName, when the
-// user's registration for serviceName differs from the one the tags were last
-// computed for (the Untracked tag's TrackedServices) or an earlier recompute
-// may not have finished (RecomputingServices), then records it. Holds
-// imageset.LockUserSets from the read of the tag through the record write.
+// image set owned by userID that has a source named serviceName, against the
+// user's current service registrations. Holds imageset.LockUserSets from the
+// read of those sets through the write.
 func RecomputeUntrackedForService(userID, serviceName string) error {
 
 	defer imageset.LockUserSets(userID)()
 	uid, err := bson.ObjectIDFromHex(userID)
 	if err != nil {
 		return fmt.Errorf("parsing user id: %w", err)
-	}
-
-	untracked, err := findAutoTagByName(uid, untrackedTagName)
-	if errors.Is(err, ErrAutoTagNotFound) {
-
-		if _, err := ensureSystemAutoTags(uid, []string{untrackedTagName}); err != nil {
-			return err
-		}
-		untracked, err = findAutoTagByName(uid, untrackedTagName)
-	}
-
-	if err != nil {
-		return err
-	}
-
-	registered := services.DefaultScheduler.IsUserRegistered(serviceName, userID)
-	recomputing := slices.Contains(untracked.RecomputingServices, serviceName)
-	if !recomputing && slices.Contains(untracked.TrackedServices, serviceName) == registered {
-		return nil
-	}
-
-	if !recomputing {
-		if err := markServiceRecomputing(untracked.ID, serviceName); err != nil {
-			return err
-		}
 	}
 
 	cursor, err := imageset.Collection.Find(context.Background(), bson.M{"kscope_userid": userID, "sources.name": serviceName})
@@ -253,82 +222,19 @@ func RecomputeUntrackedForService(userID, serviceName string) error {
 		return fmt.Errorf("finding sets for service %q: %w", serviceName, err)
 	}
 
-	if err := setAutoTagOnSets(uid, untracked.ID, sets, func(s imageset.ImageSetMongo) bool {
+	if len(sets) == 0 {
+		return nil
+	}
+
+	ids, err := ensureSystemAutoTags(uid, []string{untrackedTagName})
+	if err != nil {
+		return err
+	}
+
+	if err := setAutoTagOnSets(uid, ids[untrackedTagName], sets, func(s imageset.ImageSetMongo) bool {
 		return isUntracked(userID, &s)
 	}); err != nil {
 		return fmt.Errorf("updating untracked tag for service %q: %w", serviceName, err)
-	}
-	return recordTrackedService(untracked.ID, serviceName, registered)
-}
-
-// markServiceRecomputing adds serviceName to the recomputing list of the
-// Untracked tag tagID, before a recompute touches any set.
-func markServiceRecomputing(tagID bson.ObjectID, serviceName string) error {
-
-	update := bson.M{"$addToSet": bson.M{"recomputing_services": serviceName}}
-	if _, err := AutoTagsDB.UpdateByID(context.Background(), tagID, update); err != nil {
-		return fmt.Errorf("marking service %q recomputing: %w", serviceName, err)
-	}
-	return nil
-}
-
-// recordTrackedService records on the Untracked tag tagID whether its sets'
-// tags now count serviceName as connected, and takes serviceName off the
-// recomputing list, in one update.
-func recordTrackedService(tagID bson.ObjectID, serviceName string, tracked bool) error {
-
-	update := bson.M{"$pull": bson.M{"recomputing_services": serviceName, "tracked_services": serviceName}}
-	if tracked {
-		update = bson.M{
-			"$pull":     bson.M{"recomputing_services": serviceName},
-			"$addToSet": bson.M{"tracked_services": serviceName},
-		}
-	}
-
-	if _, err := AutoTagsDB.UpdateByID(context.Background(), tagID, update); err != nil {
-		return fmt.Errorf("recording service %q tracked state: %w", serviceName, err)
-	}
-	return nil
-}
-
-// RepairUntrackedAfterRestore runs RecomputeUntrackedForService for every
-// service an Untracked tag records as connected or recomputing, fixing tags a
-// crash or a hand-edited service entry left stale. failedServices (whose
-// restore failed, so their registrations are unknown) are skipped. Call it
-// after RestoreAllSchedules; a failed recompute is logged and retried at the
-// next startup.
-func RepairUntrackedAfterRestore(failedServices []string) error {
-
-	filter := bson.M{"name": untrackedTagName, "system": true, "$or": bson.A{
-		bson.M{"tracked_services.0": bson.M{"$exists": true}},
-		bson.M{"recomputing_services.0": bson.M{"$exists": true}},
-	}}
-	projection := bson.M{"user_id": 1, "tracked_services": 1, "recomputing_services": 1}
-
-	cursor, err := AutoTagsDB.Find(context.Background(), filter, options.Find().SetProjection(projection))
-	if err != nil {
-		return fmt.Errorf("finding untracked tags to repair: %w", err)
-	}
-	defer cursor.Close(context.Background())
-
-	var docs []AutoTagDoc
-	if err := cursor.All(context.Background(), &docs); err != nil {
-		return fmt.Errorf("finding untracked tags to repair: %w", err)
-	}
-
-	for _, doc := range docs {
-
-		userID := doc.UserID.Hex()
-		for _, name := range union(doc.TrackedServices, doc.RecomputingServices) {
-
-			if slices.Contains(failedServices, name) {
-				continue
-			}
-
-			if err := RecomputeUntrackedForService(userID, name); err != nil {
-				log.Printf("------ Warning: repairing Untracked tag for user [%s] service [%s]: %s ------", userID, name, err)
-			}
-		}
 	}
 	return nil
 }

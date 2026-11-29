@@ -11,9 +11,9 @@ import (
 const MinScheduleInterval = 12
 
 // ErrCredentialTestFailed indicates AddService rejected credentials because
-// the service reported them invalid (e.g. wrong password, expired token),
-// as opposed to an internal failure while storing them. Callers can check
-// for it with errors.Is to pick an appropriate response.
+// none were given or the service reported them invalid (e.g. wrong password,
+// expired token), as opposed to an internal failure while storing them.
+// Callers can check for it with errors.Is to pick an appropriate response.
 var ErrCredentialTestFailed = errors.New("credential test failed")
 
 // ErrSyncInProgress indicates a sync was already running for a user+service

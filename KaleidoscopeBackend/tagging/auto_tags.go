@@ -43,9 +43,6 @@ type AutoTagDoc struct {
 	SrcTagKeyMatch []string      `bson:"src_tag_key_match" json:"srcTagKeyMatch"`  // SourceTagDoc.Key values
 	Count          int           `bson:"count" json:"count"`                       // image sets currently carrying this AutoTag
 	System         bool          `bson:"system,omitempty" json:"system,omitempty"` // true for a computed tag (see system_tags.go), never user-editable
-
-	TrackedServices     []string `bson:"tracked_services,omitempty" json:"-"`     //Untracked only: services its sets' tags last counted as connected
-	RecomputingServices []string `bson:"recomputing_services,omitempty" json:"-"` //Untracked only: services whose recompute may not have finished
 }
 
 // AutoTagWithMatches is ListAutoTags' response shape, never persisted: like

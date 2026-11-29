@@ -28,8 +28,7 @@ func useTaggingTestDatabase(t *testing.T) {
 
 // registerTestUsers registers service on services.DefaultScheduler with users
 // in its rotation until the test ends. Registering a service again drops its
-// users, so each service is registered once. The registration hook is nil in
-// tests, so nothing fires.
+// users, so each service is registered once.
 func registerTestUsers(t *testing.T, service string, users ...string) {
 
 	t.Helper()
@@ -110,22 +109,7 @@ func hasTestTag(t *testing.T, setID, tagID bson.ObjectID) bool {
 	return inAutoTags
 }
 
-// setTestTag adds or removes tagID on the stored set directly, bypassing the counts.
-func setTestTag(t *testing.T, setID, tagID bson.ObjectID, on bool) {
-
-	t.Helper()
-	op := "$pull"
-	if on {
-		op = "$addToSet"
-	}
-
-	update := bson.M{op: bson.M{"autotags": tagID, "tags": tagID.Hex()}}
-	if _, err := imageset.Collection.UpdateByID(context.Background(), setID, update); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestRecomputeUntrackedForServiceFollowsRecord(t *testing.T) {
+func TestRecomputeUntrackedForService(t *testing.T) {
 
 	useTaggingTestDatabase(t)
 	const rec, kept = "recompute-rec", "recompute-kept"
@@ -150,19 +134,11 @@ func TestRecomputeUntrackedForServiceFollowsRecord(t *testing.T) {
 		t.Error("a: a set is tagged while every image is tracked")
 	}
 
-	if !slices.Equal(tag.TrackedServices, []string{rec}) || len(tag.RecomputingServices) != 0 {
-		t.Errorf("a: record %v, recomputing %v; want [%s] and none", tag.TrackedServices, tag.RecomputingServices, rec)
-	}
-
 	services.DefaultScheduler.RemoveUser(rec, user)
 	recompute("b")
 	tag = loadUntrackedTag(t, user)
 	if !hasTestTag(t, s1.ID, tag.ID) || !hasTestTag(t, s2.ID, tag.ID) || tag.Count != 2 {
 		t.Errorf("b: tagged %t/%t, count %d; want both tagged and 2", hasTestTag(t, s1.ID, tag.ID), hasTestTag(t, s2.ID, tag.ID), tag.Count)
-	}
-
-	if slices.Contains(tag.TrackedServices, rec) {
-		t.Errorf("b: record %v still lists %s after the disconnect", tag.TrackedServices, rec)
 	}
 
 	for _, id := range []bson.ObjectID{s1.ID, s2.ID} {
@@ -173,120 +149,12 @@ func TestRecomputeUntrackedForServiceFollowsRecord(t *testing.T) {
 		}
 	}
 
-	//a recompute would put the tag back, so it staying off shows the call skipped
-	setTestTag(t, s1.ID, tag.ID, false)
-	recompute("c")
-	if hasTestTag(t, s1.ID, tag.ID) {
-		t.Error("c: S1 was retagged, want the unchanged registration to skip the recompute")
-	}
-
 	if err := services.DefaultScheduler.AddUser(rec, user); err != nil {
 		t.Fatal(err)
 	}
-	recompute("d")
+	recompute("c")
 	tag = loadUntrackedTag(t, user)
-	if hasTestTag(t, s2.ID, tag.ID) || !slices.Equal(tag.TrackedServices, []string{rec}) {
-		t.Errorf("d: S2 tagged %t, record %v; want untagged and [%s]", hasTestTag(t, s2.ID, tag.ID), tag.TrackedServices, rec)
-	}
-
-	if err := markServiceRecomputing(tag.ID, rec); err != nil {
-		t.Fatal(err)
-	}
-	setTestTag(t, s1.ID, tag.ID, true)
-	recompute("e")
-	tag = loadUntrackedTag(t, user)
-	if hasTestTag(t, s1.ID, tag.ID) || len(tag.RecomputingServices) != 0 {
-		t.Errorf("e: S1 tagged %t, recomputing %v; want the listed recompute to run though the record agrees", hasTestTag(t, s1.ID, tag.ID), tag.RecomputingServices)
-	}
-
-	//a stored null autotags makes the tag's $addToSet fail
-	broken := newTrackedTestSet(user, rec)
-	broken.AutoTags = nil
-	insertTestSets(t, broken)
-	services.DefaultScheduler.RemoveUser(rec, user)
-	if err := RecomputeUntrackedForService(user, rec); err == nil {
-		t.Fatal("f: the recompute succeeded, want the null autotags to fail it")
-	}
-
-	tag = loadUntrackedTag(t, user)
-	if !slices.Equal(tag.TrackedServices, []string{rec}) || !slices.Equal(tag.RecomputingServices, []string{rec}) {
-		t.Errorf("f: record %v, recomputing %v; want the old record kept and %s still listed", tag.TrackedServices, tag.RecomputingServices, rec)
-	}
-}
-
-func TestRepairUntrackedAfterRestore(t *testing.T) {
-
-	useTaggingTestDatabase(t)
-	const gone, here, broken = "repair-gone", "repair-here", "repair-broken"
-	w, x, y, v, z := bson.NewObjectID().Hex(), bson.NewObjectID().Hex(), bson.NewObjectID().Hex(), bson.NewObjectID().Hex(), bson.NewObjectID().Hex()
-	registerTestUsers(t, here, x, y, v)
-
-	//each user's Untracked tag gets its record, recomputing list and count; nil lists stay absent
-	type fixture struct {
-		user, service        string
-		tracked, recomputing []string
-		tagged               bool
-	}
-	setIDs := make(map[string]bson.ObjectID)
-	for _, f := range []fixture{
-		{w, gone, []string{gone}, nil, false},
-		{x, here, []string{here}, nil, true},
-		{y, here, []string{here}, []string{here}, true},
-		{v, here, nil, []string{here}, true},
-		{z, broken, []string{broken}, nil, false},
-	} {
-
-		set := newTrackedTestSet(f.user, f.service)
-		insertTestSets(t, set)
-		setIDs[f.user] = set.ID
-		tag := loadUntrackedTag(t, f.user)
-
-		fields := bson.M{}
-		if f.tracked != nil {
-			fields["tracked_services"] = f.tracked
-		}
-
-		if f.recomputing != nil {
-			fields["recomputing_services"] = f.recomputing
-		}
-
-		if f.tagged {
-			fields["count"] = 1
-			setTestTag(t, set.ID, tag.ID, true)
-		}
-
-		if _, err := AutoTagsDB.UpdateByID(context.Background(), tag.ID, bson.M{"$set": fields}); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	if err := RepairUntrackedAfterRestore([]string{broken}); err != nil {
-		t.Fatal(err)
-	}
-
-	tagW := loadUntrackedTag(t, w)
-	if !hasTestTag(t, setIDs[w], tagW.ID) || len(tagW.TrackedServices) != 0 {
-		t.Errorf("W: tagged %t, record %v; want the crashed disconnect finished", hasTestTag(t, setIDs[w], tagW.ID), tagW.TrackedServices)
-	}
-
-	tagX := loadUntrackedTag(t, x)
-	if !hasTestTag(t, setIDs[x], tagX.ID) || !slices.Equal(tagX.TrackedServices, []string{here}) {
-		t.Errorf("X: tagged %t, record %v; want a registration matching its record left alone", hasTestTag(t, setIDs[x], tagX.ID), tagX.TrackedServices)
-	}
-
-	tagY := loadUntrackedTag(t, y)
-	if hasTestTag(t, setIDs[y], tagY.ID) || len(tagY.RecomputingServices) != 0 {
-		t.Errorf("Y: tagged %t, recomputing %v; want the unfinished recompute finished", hasTestTag(t, setIDs[y], tagY.ID), tagY.RecomputingServices)
-	}
-
-	tagV := loadUntrackedTag(t, v)
-	if hasTestTag(t, setIDs[v], tagV.ID) || !slices.Equal(tagV.TrackedServices, []string{here}) || len(tagV.RecomputingServices) != 0 {
-		t.Errorf("V: tagged %t, record %v, recomputing %v; want a service named only by the recomputing list recomputed",
-			hasTestTag(t, setIDs[v], tagV.ID), tagV.TrackedServices, tagV.RecomputingServices)
-	}
-
-	tagZ := loadUntrackedTag(t, z)
-	if hasTestTag(t, setIDs[z], tagZ.ID) || !slices.Equal(tagZ.TrackedServices, []string{broken}) {
-		t.Errorf("Z: tagged %t, record %v; want a service whose restore failed skipped", hasTestTag(t, setIDs[z], tagZ.ID), tagZ.TrackedServices)
+	if hasTestTag(t, s1.ID, tag.ID) || hasTestTag(t, s2.ID, tag.ID) || tag.Count != 0 {
+		t.Errorf("c: tagged %t/%t, count %d; want neither tagged and 0", hasTestTag(t, s1.ID, tag.ID), hasTestTag(t, s2.ID, tag.ID), tag.Count)
 	}
 }

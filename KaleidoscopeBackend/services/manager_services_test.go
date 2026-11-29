@@ -7,7 +7,9 @@ import (
 	"errors"
 	"log"
 	"os"
+	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -412,5 +414,25 @@ func TestTaskPanicIsReported(t *testing.T) {
 	progress.mu.Unlock()
 	if len(failed) != 1 || failed[0].Reason != "server error" {
 		t.Errorf("failed items %+v, want one with reason \"server error\"", failed)
+	}
+}
+
+func TestCredentialFieldsMatchExternalApiKeys(t *testing.T) {
+
+	keys := reflect.TypeFor[ExternalApiKeys]()
+	names := make([]string, 0, keys.NumField())
+	for i := range keys.NumField() {
+
+		field := keys.Field(i)
+		if field.Type.Kind() != reflect.String {
+			t.Errorf("field %s is %s; connectedFilter and isEmpty assume strings", field.Name, field.Type)
+		}
+
+		name, _, _ := strings.Cut(field.Tag.Get("bson"), ",")
+		names = append(names, name)
+	}
+
+	if !slices.Equal(names, credentialFields) {
+		t.Errorf("ExternalApiKeys' bson names are %v, credentialFields is %v", names, credentialFields)
 	}
 }

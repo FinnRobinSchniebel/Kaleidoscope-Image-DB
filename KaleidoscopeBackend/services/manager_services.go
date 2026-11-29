@@ -19,7 +19,7 @@ import (
 // 1. each service must implement the Service provider interface functions
 // 2. Sync must call done(err) exactly once when the sync finishes (nil) or fails (the error) to allow for a new sync to start for the user and to publish its report. Failure to do so will result in the user being unable to sync again until a server restart
 // 3. Each task returns the results of what it did; the scheduler records them in the sync's report
-// 4. Rotation membership (AddUser/RemoveUser), periodic scheduling, and the active-sync guard are all managed centrally by the Scheduler (see RestoreAllSchedules, fireCredentialHook, fireSyncSettingsHook, RemoveService), which schedules jobs using the provider's own Sync method. OnCredentialsUpdated/OnCredentialsRemoved only need to handle service-specific state, e.g. invalidating a cached session.
+// 4. Rotation membership (AddUser/RemoveUser), periodic scheduling, and the active-sync guard are all managed centrally by the Scheduler (see RestoreAllSchedules, fireCredentialHook, fireSyncSettingsHook, RemoveService), which schedules jobs using the provider's own Sync method. OnCredentialsUpdated/OnCredentialsRemoved only need to handle service-specific state, e.g. invalidating a cached session. A service counts as connected only while at least one credential field is stored (connectedFilter); a disconnect deletes the credentials and keeps the sync data.
 // 5. Each task gets a ctx: pass it to every imageset call and download, and never take imageset locks yourself. A busy library lock pauses the task while the scheduler serves other users, and removing the service cancels it. A task may call imageset.Pause(ctx) to yield on its own.
 
 // Task is a unit of work submitted to the scheduler by a service integration.
@@ -198,7 +198,12 @@ type Scheduler struct {
 	// (e.g. re-adding a user to rotation after their credentials were just
 	// deleted). Values are *sync.Mutex, created lazily and never removed:
 	// cardinality is bounded by distinct (service, user) pairs ever seen.
+	// SetServiceSyncSchedule and finishRegistrationChangeInBackground take it too.
 	registrationLocks sync.Map
+
+	// registrationTasks counts the goroutines finishRegistrationChangeInBackground
+	// started; tests wait on it.
+	registrationTasks sync.WaitGroup
 }
 
 // DefaultScheduler is the package-level scheduler used by all service integrations.
@@ -290,13 +295,13 @@ func (s *Scheduler) RegisterService(name string, cfg ServiceConfig) {
 // service's rotation changes, so dependent state elsewhere can be kept in
 // sync (e.g. tagging's computed "Untracked" tag). Owned here, not by the
 // dependent package, to avoid an import cycle: services must not depend on
-// its listeners.
+// its listeners. It runs under the pair's registration lock (or in the startup
+// restore, before the API starts) and must not call AddService or RemoveService.
 type RegistrationListener interface {
-	OnServiceRegistrationChanged(userId, serviceName string)
+	OnServiceRegistrationChanged(userId, serviceName string) error
 }
 
-// RegistrationHook is notified by AddUser/RemoveUser on every actual
-// registration change (not on no-op calls). nil is a valid, no-op default.
+// RegistrationHook is run by finishRegistrationChange. nil is a valid, no-op default.
 var RegistrationHook RegistrationListener
 
 // AddUser adds a user to a service's round-robin rotation.
@@ -310,12 +315,6 @@ func (s *Scheduler) AddUser(serviceName, userId string) error {
 
 	if _, created := ss.ensureUser(userId); created {
 		fmt.Printf("Services: Added user [%s] to service: %s", userId, serviceName)
-		if RegistrationHook != nil {
-			go func() {
-				defer logRecoveredPanic("a registration hook")
-				RegistrationHook.OnServiceRegistrationChanged(userId, serviceName)
-			}()
-		}
 	}
 	return nil
 }
@@ -384,12 +383,6 @@ func (s *Scheduler) RemoveUser(serviceName, userId string) error {
 	}
 
 	fmt.Printf("Services: Removed user [%s] from service: %s", userId, serviceName)
-	if RegistrationHook != nil {
-		go func() {
-			defer logRecoveredPanic("a registration hook")
-			RegistrationHook.OnServiceRegistrationChanged(userId, serviceName)
-		}()
-	}
 	return nil
 }
 
@@ -459,11 +452,15 @@ func (s *Scheduler) RegisterProvider(p ServiceProvider) {
 	s.mu.Unlock()
 }
 
-// RestoreAllSchedules re-registers every user's rotation membership and
-// periodic sync job for every registered provider, from what's stored in the
-// database. Call once at startup after Start. It returns the providers whose
-// stored users couldn't be read, so their registrations are unknown.
-func (s *Scheduler) RestoreAllSchedules() (failed []string) {
+// RestoreAllSchedules re-registers every connected user's rotation membership
+// and periodic sync job for every registered provider, from what's stored in
+// the database, then finishes registration changes a crash or failed hook
+// interrupted, unless some provider's users couldn't be read. Every user is
+// registered before any schedule is applied or change finished, since a set's
+// Untracked tag reads every source's registration. Call once at startup after
+// Start.
+func (s *Scheduler) RestoreAllSchedules() {
+
 	s.mu.RLock()
 	ps := make([]ServiceProvider, 0, len(s.providers))
 	for _, p := range s.providers {
@@ -471,23 +468,74 @@ func (s *Scheduler) RestoreAllSchedules() (failed []string) {
 	}
 	s.mu.RUnlock()
 
+	restored := make(map[string][]UserServices, len(ps))
+	readFailed := false
 	for _, p := range ps {
+
 		docs, err := GetAllUsersWithService(p.Name())
 		if err != nil {
 			fmt.Printf("ERROR: Services: could not restore schedules for %s: %v\n", p.Name(), err)
-			failed = append(failed, p.Name())
+			readFailed = true
 			continue
 		}
+
 		for _, doc := range docs {
 			_ = s.AddUser(p.Name(), doc.UserId)
-			entry := doc.Services[p.Name()]
-			if err := s.applySchedule(p, doc.UserId, entry.Sync); err != nil {
+		}
+		restored[p.Name()] = docs
+	}
+
+	for _, p := range ps {
+
+		docs, ok := restored[p.Name()]
+		if !ok {
+			continue
+		}
+
+		for _, doc := range docs {
+
+			if err := s.applySchedule(p, doc.UserId, doc.Services[p.Name()].Sync); err != nil {
 				fmt.Printf("ERROR: Services: failed to restore schedule for user: %s, service: %s: %v\n", doc.UserId, p.Name(), err)
 			}
 		}
 		fmt.Printf("Services: restored schedules for %d user(s) on %s\n", len(docs), p.Name())
 	}
-	return failed
+
+	if readFailed {
+		fmt.Printf("ERROR: Services: interrupted registration changes are left for the next startup, since a provider's users couldn't be read\n")
+		return
+	}
+
+	for _, p := range ps {
+		s.finishInterruptedRegistrations(p.Name(), restored[p.Name()])
+	}
+}
+
+// finishInterruptedRegistrations runs finishRegistrationChange for every user
+// whose latest recorded registration in serviceName differs from the live
+// one. restored holds the users the restore registered; no record counts as
+// disconnected.
+func (s *Scheduler) finishInterruptedRegistrations(serviceName string, restored []UserServices) {
+
+	latest, err := findLatestRegistrations(serviceName)
+	if err != nil {
+		fmt.Printf("ERROR: Services: reading %s registrations: %v\n", serviceName, err)
+		return
+	}
+
+	for userId, event := range latest {
+
+		if event.Connected != s.IsUserRegistered(serviceName, userId) {
+			s.finishRegistrationChange(serviceName, userId)
+		}
+	}
+
+	for _, doc := range restored {
+
+		if _, recorded := latest[doc.UserId]; !recorded {
+			s.finishRegistrationChange(serviceName, doc.UserId)
+		}
+	}
 }
 
 // applySchedule (re)registers userId's periodic sync job for p's service from
@@ -507,12 +555,18 @@ func (s *Scheduler) SyncUser(serviceName, userId string) error {
 	return s.runSync(serviceName, userId, "manual", p.Sync)
 }
 
-// runSync launches sync for userId on serviceName: it guards against a second
-// concurrent run for the same service+user, stamps LastSynced, and logs the
-// launch as kind ("manual" or "periodic"). sync owns the guard from here on —
-// it must call the done callback it receives exactly once, on every return
-// path, once the run has truly finished (see SyncFunc).
+// runSync launches sync for userId on serviceName: it rejects a user who isn't
+// registered (ErrServiceNotConnected) before writing anything, guards against
+// a second concurrent run for the same service+user, stamps LastSynced, and
+// logs the launch as kind ("manual" or "periodic"). sync owns the guard from
+// here on — it must call the done callback it receives exactly once, on every
+// return path, once the run has truly finished (see SyncFunc).
 func (s *Scheduler) runSync(serviceName, userId, kind string, sync SyncFunc) error {
+
+	if !s.IsUserRegistered(serviceName, userId) {
+		return fmt.Errorf("%w: %q", ErrServiceNotConnected, serviceName)
+	}
+
 	progress := newSyncProgress(serviceName)
 	if _, alreadyRunning := s.activeSyncs.LoadOrStore(syncKey(serviceName, userId), progress); alreadyRunning {
 		return fmt.Errorf("%w: %s sync for user %s", ErrSyncInProgress, serviceName, userId)
@@ -587,8 +641,15 @@ func (s *Scheduler) registrationLock(serviceName, userId string) *sync.Mutex {
 // shared-state side effects and may be slow: no reason to make a concurrent
 // RemoveService wait on it. This is the only path that should ever call
 // AddServiceCredentials, so bad credentials can never be persisted or acted
-// on by any other caller.
+// on by any other caller. Empty credentials are rejected. A connect that
+// registers the user clears its last_synced first (keeping the interval) and
+// finishes the registration change in the background.
 func (s *Scheduler) AddService(serviceName, userId string, creds ExternalApiKeys) error {
+
+	if creds.isEmpty() {
+		return fmt.Errorf("%w: no credentials given", ErrCredentialTestFailed)
+	}
+
 	if err := s.TestCredentials(serviceName, userId, creds); err != nil {
 		return fmt.Errorf("%w: %v", ErrCredentialTestFailed, err)
 	}
@@ -597,11 +658,23 @@ func (s *Scheduler) AddService(serviceName, userId string, creds ExternalApiKeys
 	lock.Lock()
 	defer lock.Unlock()
 
+	wasRegistered := s.IsUserRegistered(serviceName, userId)
+	if !wasRegistered {
+
+		if err := clearServiceLastSynced(userId, serviceName); err != nil {
+			return err
+		}
+	}
+
 	if err := AddServiceCredentials(userId, serviceName, creds); err != nil {
 		return err
 	}
+
 	_ = s.AddUser(serviceName, userId)
 	s.fireCredentialHook(serviceName, userId, creds)
+	if !wasRegistered {
+		s.finishRegistrationChangeInBackground(serviceName, userId)
+	}
 	return nil
 }
 
@@ -610,7 +683,9 @@ func (s *Scheduler) AddService(serviceName, userId string, creds ExternalApiKeys
 // active-sync guard is cleared last, deliberately: clearing it before
 // credentials are removed would let a new SyncUser call slip through while
 // reading now-stale credentials. Takes the same registration lock as
-// AddService so the two can't interleave.
+// AddService so the two can't interleave. Only the credentials are deleted;
+// the sync data stays. A disconnect that unregistered the user finishes the
+// registration change in the background, even when the delete failed.
 func (s *Scheduler) RemoveService(serviceName, userId string) error {
 	p, ok := s.provider(serviceName)
 	if !ok {
@@ -624,10 +699,51 @@ func (s *Scheduler) RemoveService(serviceName, userId string) error {
 	s.cancelSync(serviceName, userId)
 	p.OnCredentialsRemoved(userId)
 	s.CancelPeriodic(serviceName, userId)
+	wasRegistered := s.IsUserRegistered(serviceName, userId)
 	_ = s.RemoveUser(serviceName, userId)
-	err := DeleteServiceInfo(userId, serviceName)
+	err := DeleteServiceCredentials(userId, serviceName)
+	if wasRegistered {
+		s.finishRegistrationChangeInBackground(serviceName, userId)
+	}
 	s.clearActiveSync(serviceName, userId)
 	return err
+}
+
+// finishRegistrationChange runs RegistrationHook for userId's current
+// registration in serviceName, then records that registration. A failed or
+// panicking hook is logged and nothing is recorded. The caller holds the
+// pair's registration lock, or is the startup restore.
+func (s *Scheduler) finishRegistrationChange(serviceName, userId string) {
+
+	defer logRecoveredPanic("a registration hook")
+	if RegistrationHook != nil {
+
+		if err := RegistrationHook.OnServiceRegistrationChanged(userId, serviceName); err != nil {
+			log.Printf("------ Warning: registration hook for user [%s] service [%s]: %s ------", userId, serviceName, err)
+			return
+		}
+	}
+
+	if err := recordRegistration(userId, serviceName, s.IsUserRegistered(serviceName, userId)); err != nil {
+		log.Printf("------ Warning: recording registration for user [%s] service [%s]: %s ------", userId, serviceName, err)
+	}
+}
+
+// finishRegistrationChangeInBackground runs finishRegistrationChange in a
+// goroutine holding the pair's registration lock, so the hook and its record
+// see one registration. Called with that lock held, it starts once the caller
+// releases it.
+func (s *Scheduler) finishRegistrationChangeInBackground(serviceName, userId string) {
+
+	s.registrationTasks.Add(1)
+	go func() {
+
+		defer s.registrationTasks.Done()
+		lock := s.registrationLock(serviceName, userId)
+		lock.Lock()
+		defer lock.Unlock()
+		s.finishRegistrationChange(serviceName, userId)
+	}()
 }
 
 // ensureUser returns the userEntry for userId within ss, creating it and

@@ -69,6 +69,10 @@ func SyncService(c *fiber.Ctx) error {
 		if errors.Is(err, ErrSyncInProgress) {
 			return c.Status(fiber.StatusConflict).SendString(err.Error())
 		}
+
+		if errors.Is(err, ErrServiceNotConnected) {
+			return c.Status(fiber.StatusNotFound).SendString(err.Error())
+		}
 		return c.Status(fiber.StatusBadRequest).SendString(err.Error())
 	}
 	return c.Status(fiber.StatusAccepted).SendString(service + " sync added to queue")
@@ -89,8 +93,10 @@ func RemoveService(c *fiber.Ctx) error {
 	return c.SendStatus(fiber.StatusOK)
 }
 
-// SetServiceSyncSchedule updates a user's sync scheduling settings for a service
-// (currently just SyncIntervalHours) without touching stored credentials.
+// SetServiceSyncSchedule updates a connected user's sync scheduling settings
+// for a service (currently just SyncIntervalHours) without touching stored
+// credentials. It holds the user's registration lock for the service, so it
+// can't interleave with a disconnect.
 func SetServiceSyncSchedule(c *fiber.Ctx) error {
 	userID := c.Locals("UserID").(string)
 	service := c.Params("name")
@@ -106,6 +112,14 @@ func SetServiceSyncSchedule(c *fiber.Ctx) error {
 	}
 	if params.SyncIntervalHours != 0 {
 		params.SyncIntervalHours = max(params.SyncIntervalHours, MinScheduleInterval)
+	}
+
+	lock := DefaultScheduler.registrationLock(service, userID)
+	lock.Lock()
+	defer lock.Unlock()
+
+	if !DefaultScheduler.IsUserRegistered(service, userID) {
+		return c.Status(fiber.StatusNotFound).SendString(fmt.Errorf("%w: %q", ErrServiceNotConnected, service).Error())
 	}
 
 	if err := SetServiceSyncInterval(userID, service, params.SyncIntervalHours); err != nil {
