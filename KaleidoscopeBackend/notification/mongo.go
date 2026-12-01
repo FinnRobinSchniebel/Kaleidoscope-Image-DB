@@ -19,13 +19,15 @@ var Collection *mongo.Collection
 
 // EnsureIndexes creates the index a user's notifications are listed by, newest
 // first with _id breaking ties (listNotifications), the index of a user's
-// unread ones (countUnreadByType), and a partial index of the pending-update
-// notifications still pending, by set (findPendingUpdateKeys). Idempotent,
-// safe to call on every startup.
+// unread ones (countUnreadByType), an index by user, status and type
+// (countActionNeeded, findLivePendingImageUpdates), and a partial index of the
+// pending-update notifications still pending, by set (findPendingUpdateKeys).
+// Idempotent, safe to call on every startup.
 func EnsureIndexes(ctx context.Context) error {
 	_, err := Collection.Indexes().CreateMany(ctx, []mongo.IndexModel{
 		{Keys: bson.D{{Key: "user_id", Value: 1}, {Key: "created_at", Value: -1}, {Key: "_id", Value: -1}}},
 		{Keys: bson.D{{Key: "user_id", Value: 1}, {Key: "read_at", Value: 1}}},
+		{Keys: bson.D{{Key: "user_id", Value: 1}, {Key: "status", Value: 1}, {Key: "type", Value: 1}}},
 		{
 			Keys:    bson.D{{Key: "payload.set_id", Value: 1}},
 			Options: options.Index().SetPartialFilterExpression(bson.M{"type": TypePendingImageUpdate, "status": StatusPending}),
@@ -183,6 +185,18 @@ func countUnreadByType(ctx context.Context, userID string) (map[Type]int64, erro
 		}
 	}
 	return counts, nil
+}
+
+// countActionNeeded returns how many of userID's notifications of a known type
+// are pending, read or not.
+func countActionNeeded(ctx context.Context, userID string) (int64, error) {
+
+	pending := notificationFilter{types: knownTypes, statuses: []Status{StatusPending}}
+	count, err := Collection.CountDocuments(ctx, pending.buildQuery(userID))
+	if err != nil {
+		return 0, fmt.Errorf("counting notifications that need action: %w", err)
+	}
+	return count, nil
 }
 
 // markRead sets read_at to now on each of ids that is userID's and still

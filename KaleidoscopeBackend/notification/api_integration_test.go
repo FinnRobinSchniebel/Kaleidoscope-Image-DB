@@ -24,7 +24,7 @@ func newNotificationApp(userID string) *fiber.App {
 		return c.Next()
 	})
 	app.Get("/api/notifications", ListNotificationsHandler)
-	app.Get("/api/notifications/unread", UnreadCountsHandler)
+	app.Get("/api/notifications/counts", NotificationCountsHandler)
 	app.Post("/api/notifications/read", MarkReadHandler)
 	return app
 }
@@ -86,20 +86,30 @@ func TestNotificationRoutes(t *testing.T) {
 		return status, page, body
 	}
 
-	//the unread counts of app's user
-	unreadCounts := func(app *fiber.App) map[Type]int64 {
+	//the unread and action-needed counts of app's user, from a body of exactly those two keys
+	counts := func(app *fiber.App) (map[Type]int64, int64) {
 
 		t.Helper()
-		status, body := sendRequest(t, app, "GET", "/api/notifications/unread", "")
+		status, body := sendRequest(t, app, "GET", "/api/notifications/counts", "")
 		if status != fiber.StatusOK {
-			t.Fatalf("unread counts: %d %s", status, body)
+			t.Fatalf("counts: %d %s", status, body)
 		}
 
-		var counts map[Type]int64
-		if err := json.Unmarshal([]byte(body), &counts); err != nil {
-			t.Fatalf("decoding %s: %v", body, err)
+		var parts map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(body), &parts); err != nil || len(parts) != 2 || parts["unread"] == nil || parts["action_needed"] == nil {
+			t.Fatalf("counts: %s (%v), want only unread and action_needed", body, err)
 		}
-		return counts
+
+		var unread map[Type]int64
+		var actionNeeded int64
+		if err := json.Unmarshal(parts["unread"], &unread); err != nil {
+			t.Fatalf("decoding unread in %s: %v", body, err)
+		}
+
+		if err := json.Unmarshal(parts["action_needed"], &actionNeeded); err != nil {
+			t.Fatalf("decoding action_needed in %s: %v", body, err)
+		}
+		return unread, actionNeeded
 	}
 
 	//a mark-read body naming ids
@@ -176,8 +186,8 @@ func TestNotificationRoutes(t *testing.T) {
 	}
 
 	want := map[Type]int64{TypeImportReport: 1, TypeSuggestedMerge: 1, TypePendingImageUpdate: 1}
-	if got := unreadCounts(user1); !maps.Equal(got, want) {
-		t.Errorf("d. unread counts %v, want %v", got, want)
+	if unread, actionNeeded := counts(user1); !maps.Equal(unread, want) || actionNeeded != 2 {
+		t.Errorf("d. unread counts %v and action needed %d, want %v and 2", unread, actionNeeded, want)
 	}
 
 	if status, body := sendRequest(t, user1, "POST", "/api/notifications/read", idsBody([]string{suggestion.Hex()})); status != fiber.StatusOK || body != `{"read":["`+suggestion.Hex()+`"]}` {
@@ -185,8 +195,8 @@ func TestNotificationRoutes(t *testing.T) {
 	}
 
 	want[TypeSuggestedMerge] = 0
-	if got := unreadCounts(user1); !maps.Equal(got, want) {
-		t.Errorf("e. unread counts after marking the suggestion read %v, want %v", got, want)
+	if unread, actionNeeded := counts(user1); !maps.Equal(unread, want) || actionNeeded != 2 {
+		t.Errorf("e. after marking the suggestion read, unread counts %v and action needed %d, want %v and 2", unread, actionNeeded, want)
 	}
 
 	if status, body := sendRequest(t, user1, "POST", "/api/notifications/read", idsBody([]string{other.Hex()})); status != fiber.StatusOK || body != `{"read":[]}` {

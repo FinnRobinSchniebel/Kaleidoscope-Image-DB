@@ -243,7 +243,7 @@ func StartAPI() {
 
 	//notifications
 	app.Get("/api/notifications", authutil.AuthSessionToken, notification.ListNotificationsHandler)
-	app.Get("/api/notifications/unread", authutil.AuthSessionToken, notification.UnreadCountsHandler)
+	app.Get("/api/notifications/counts", authutil.AuthSessionToken, notification.NotificationCountsHandler)
 	app.Post("/api/notifications/read", authutil.AuthSessionToken, notification.MarkReadHandler)
 
 	//get all author names

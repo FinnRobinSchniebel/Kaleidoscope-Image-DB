@@ -336,7 +336,7 @@ func TestListNotifications(t *testing.T) {
 	}
 }
 
-func TestCountUnreadByType(t *testing.T) {
+func TestNotificationCounts(t *testing.T) {
 
 	useNotificationsTestDatabase(t)
 	ctx := context.Background()
@@ -366,23 +366,34 @@ func TestCountUnreadByType(t *testing.T) {
 	add("user1", TypeImportReport, "", false)
 	add("user1", TypeImportReport, "", true)
 	add("user1", TypeSuggestedMerge, StatusPending, false)
+	add("user1", TypeSuggestedMerge, StatusPending, true)
 	add("user1", TypeSuggestedMerge, StatusDeclined, false)
 	add("user1", TypeSuggestedMerge, StatusInvalid, false)
 	add("user1", TypeSuggestedMerge, StatusCombined, true)
+	add("user1", TypeSuggestedMerge, StatusAccepted, true)
 	add("user1", TypePendingImageUpdate, StatusInvalid, false)
 	add("user1", TypePendingImageUpdate, StatusPending, true)
 	add("user1", "bogus", "", false)
+	add("user1", "bogus", StatusPending, false)
 	add("user2", TypeImportReport, "", false)
 	add("user2", TypePendingImageUpdate, StatusPending, false)
 
 	want := map[Type]int64{TypeImportReport: 2, TypeSuggestedMerge: 2, TypePendingImageUpdate: 0}
 	if got, err := countUnreadByType(ctx, "user1"); err != nil || !maps.Equal(got, want) {
-		t.Errorf("user1: %v (%v), want %v", got, err, want)
+		t.Errorf("user1's unread: %v (%v), want %v", got, err, want)
+	}
+
+	if got, err := countActionNeeded(ctx, "user1"); err != nil || got != 3 {
+		t.Errorf("user1's action needed: %d (%v), want 3", got, err)
 	}
 
 	none := map[Type]int64{TypeImportReport: 0, TypeSuggestedMerge: 0, TypePendingImageUpdate: 0}
 	if got, err := countUnreadByType(ctx, "user3"); err != nil || !maps.Equal(got, none) {
-		t.Errorf("a user with none: %v (%v), want %v", got, err, none)
+		t.Errorf("unread for a user with none: %v (%v), want %v", got, err, none)
+	}
+
+	if got, err := countActionNeeded(ctx, "user3"); err != nil || got != 0 {
+		t.Errorf("action needed for a user with none: %d (%v), want 0", got, err)
 	}
 }
 

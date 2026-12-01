@@ -135,17 +135,23 @@ func ListNotificationsHandler(c *fiber.Ctx) error {
 	return c.JSON(page)
 }
 
-// UnreadCountsHandler serves GET /api/notifications/unread: how many of the
-// caller's notifications are unread and not invalid, per type.
-func UnreadCountsHandler(c *fiber.Ctx) error {
+// NotificationCountsHandler serves GET /api/notifications/counts: how many of
+// the caller's notifications are unread and not invalid, per type, and how
+// many are pending, read or not.
+func NotificationCountsHandler(c *fiber.Ctx) error {
 
 	userID := c.Locals("UserID").(string)
-	counts, err := countUnreadByType(c.UserContext(), userID)
-	if err != nil {
-		log.Printf("------ Warning: counting unread notifications for user [%s]: %s ------", userID, err)
-		return c.Status(fiber.StatusInternalServerError).SendString("couldn't count unread notifications")
+	unread, err := countUnreadByType(c.UserContext(), userID)
+	var actionNeeded int64
+	if err == nil {
+		actionNeeded, err = countActionNeeded(c.UserContext(), userID)
 	}
-	return c.JSON(counts)
+
+	if err != nil {
+		log.Printf("------ Warning: counting notifications for user [%s]: %s ------", userID, err)
+		return c.Status(fiber.StatusInternalServerError).SendString("couldn't count notifications")
+	}
+	return c.JSON(fiber.Map{"unread": unread, "action_needed": actionNeeded})
 }
 
 // MarkReadHandler serves POST /api/notifications/read: marks the caller's
