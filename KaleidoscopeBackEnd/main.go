@@ -241,6 +241,11 @@ func StartAPI() {
 	//special service
 	app.Post("/api/service/pixivconnect", authutil.AuthSessionToken, services.PixivConnect)
 
+	//notifications
+	app.Get("/api/notifications", authutil.AuthSessionToken, notification.ListNotificationsHandler)
+	app.Get("/api/notifications/unread", authutil.AuthSessionToken, notification.UnreadCountsHandler)
+	app.Post("/api/notifications/read", authutil.AuthSessionToken, notification.MarkReadHandler)
+
 	//get all author names
 
 	//set to listen on port 3000

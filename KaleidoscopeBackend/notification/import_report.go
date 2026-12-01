@@ -30,9 +30,9 @@ const (
 
 // ItemResult is one thing an import did.
 type ItemResult struct {
-	Kind   ItemKind      `json:"-" bson:"-"`                          //picks the list; implied by it once recorded
-	Ref    string        `json:"ref" bson:"ref"`                      //zip group key or file path, or source ID
-	SetID  bson.ObjectID `json:"set_id,omitempty" bson:"set_id,omitempty"`
+	Kind   ItemKind      `json:"-" bson:"-"`     //picks the list; implied by it once recorded
+	Ref    string        `json:"ref" bson:"ref"` //zip group key or file path, or source ID
+	SetID  bson.ObjectID `json:"set_id,omitzero" bson:"set_id,omitempty"`
 	Reason string        `json:"reason,omitempty" bson:"reason,omitempty"`
 }
 

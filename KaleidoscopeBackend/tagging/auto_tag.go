@@ -89,7 +89,7 @@ func ProcessSourceTags(userID string, set *imageset.ImageSetMongo, sourceIdx int
 		counted.TagsAfter = slices.Clone(set.Tags)
 	}
 
-	// last count write; if it fails, none of its own change landed
+	// last count write; counted gets it only on success, so a failure partway isn't undone
 	if _, err = RecomputeSystemTags(userID, set); err != nil {
 		return imageset.TagCountChange{}, err
 	}

@@ -7,6 +7,7 @@ import (
 	"log"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -16,19 +17,221 @@ import (
 
 var Collection *mongo.Collection
 
-// EnsureIndexes creates the index a user's notifications are listed by,
-// newest first, and a partial index of the pending-update notifications still
-// pending, by set (findPendingUpdateKeys). Idempotent, safe to call on every
-// startup.
+// EnsureIndexes creates the index a user's notifications are listed by, newest
+// first with _id breaking ties (listNotifications), the index of a user's
+// unread ones (countUnreadByType), and a partial index of the pending-update
+// notifications still pending, by set (findPendingUpdateKeys). Idempotent,
+// safe to call on every startup.
 func EnsureIndexes(ctx context.Context) error {
 	_, err := Collection.Indexes().CreateMany(ctx, []mongo.IndexModel{
-		{Keys: bson.D{{Key: "user_id", Value: 1}, {Key: "created_at", Value: -1}}},
+		{Keys: bson.D{{Key: "user_id", Value: 1}, {Key: "created_at", Value: -1}, {Key: "_id", Value: -1}}},
+		{Keys: bson.D{{Key: "user_id", Value: 1}, {Key: "read_at", Value: 1}}},
 		{
 			Keys:    bson.D{{Key: "payload.set_id", Value: 1}},
 			Options: options.Index().SetPartialFilterExpression(bson.M{"type": TypePendingImageUpdate, "status": StatusPending}),
 		},
 	})
 	return err
+}
+
+// notificationFilter narrows a user's notifications; an empty list or a nil
+// read matches every value.
+type notificationFilter struct {
+	types    []Type
+	statuses []Status
+	read     *bool
+}
+
+// buildQuery returns the query for userID's notifications that f matches.
+// Unread is matched as a null read_at: nothing stores a null, and the unread
+// index serves it.
+func (f notificationFilter) buildQuery(userID string) bson.M {
+
+	query := bson.M{"user_id": userID}
+
+	if len(f.types) > 0 {
+		query["type"] = bson.M{"$in": f.types}
+	}
+
+	if len(f.statuses) > 0 {
+		query["status"] = bson.M{"$in": f.statuses}
+	}
+
+	if f.read != nil {
+
+		if *f.read {
+			query["read_at"] = bson.M{"$ne": nil}
+		} else {
+			query["read_at"] = nil
+		}
+	}
+	return query
+}
+
+// errUnknownCursor is returned for a cursor that isn't one of the user's
+// notifications.
+var errUnknownCursor = errors.New("unknown cursor")
+
+// listQuery selects one page of a user's notifications.
+type listQuery struct {
+	filter notificationFilter
+	after  bson.ObjectID //the previous page's next cursor; zero for the first page
+	limit  int
+}
+
+// notificationPage is one page of a user's notifications, newest first.
+type notificationPage struct {
+	Notifications []Notification `json:"notifications"`
+	NextCursor    string         `json:"next_cursor,omitempty"` //absent on the last page
+}
+
+// listNotifications returns userID's notifications that q matches, newest
+// first (created_at, then _id), at most q.limit of them after q.after;
+// q.limit must be positive. A notification that doesn't decode is logged and
+// left out, but still counts toward the page and can be its next cursor, so
+// paging passes it.
+func listNotifications(ctx context.Context, userID string, q listQuery) (notificationPage, error) {
+
+	query := q.filter.buildQuery(userID)
+
+	if !q.after.IsZero() {
+
+		var cursor struct {
+			CreatedAt time.Time `bson:"created_at"`
+		}
+		err := Collection.FindOne(ctx, bson.M{"_id": q.after, "user_id": userID}, options.FindOne().SetProjection(bson.M{"created_at": 1})).Decode(&cursor)
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return notificationPage{}, fmt.Errorf("%w: %s", errUnknownCursor, q.after.Hex())
+		}
+
+		if err != nil {
+			return notificationPage{}, fmt.Errorf("reading the cursor notification: %w", err)
+		}
+
+		query["$or"] = bson.A{
+			bson.M{"created_at": bson.M{"$lt": cursor.CreatedAt}},
+			bson.M{"created_at": cursor.CreatedAt, "_id": bson.M{"$lt": q.after}},
+		}
+	}
+
+	opts := options.Find().SetSort(bson.D{{Key: "created_at", Value: -1}, {Key: "_id", Value: -1}}).SetLimit(int64(q.limit + 1))
+	found, err := Collection.Find(ctx, query, opts)
+	if err != nil {
+		return notificationPage{}, fmt.Errorf("finding notifications: %w", err)
+	}
+	defer found.Close(ctx)
+
+	page := notificationPage{Notifications: []Notification{}}
+	var last bson.ObjectID
+	for fetched := 0; found.Next(ctx); fetched++ {
+
+		if fetched == q.limit {
+			page.NextCursor = last.Hex()
+			break
+		}
+
+		last, _ = found.Current.Lookup("_id").ObjectIDOK()
+		var n Notification
+		if err := found.Decode(&n); err != nil {
+			log.Printf("------ Warning: notification %s left out of the list: %s ------", last.Hex(), err)
+			continue
+		}
+		page.Notifications = append(page.Notifications, n)
+	}
+
+	if err := found.Err(); err != nil {
+		return notificationPage{}, fmt.Errorf("reading notifications: %w", err)
+	}
+	return page, nil
+}
+
+// countUnreadByType returns how many of userID's notifications are unread and
+// not invalid, per known type, with every known type included. Unknown types
+// aren't counted, matching the list.
+func countUnreadByType(ctx context.Context, userID string) (map[Type]int64, error) {
+
+	unread := false
+	match := notificationFilter{read: &unread}.buildQuery(userID)
+	match["status"] = bson.M{"$ne": StatusInvalid}
+
+	pipeline := mongo.Pipeline{
+		{{Key: "$match", Value: match}},
+		{{Key: "$group", Value: bson.M{"_id": "$type", "count": bson.M{"$sum": 1}}}},
+	}
+	grouped, err := Collection.Aggregate(ctx, pipeline)
+	if err != nil {
+		return nil, fmt.Errorf("counting unread notifications: %w", err)
+	}
+
+	var rows []struct {
+		Type  Type  `bson:"_id"`
+		Count int64 `bson:"count"`
+	}
+	if err := grouped.All(ctx, &rows); err != nil {
+		return nil, fmt.Errorf("reading unread notification counts: %w", err)
+	}
+
+	counts := make(map[Type]int64, len(knownTypes))
+	for _, typ := range knownTypes {
+		counts[typ] = 0
+	}
+
+	for _, row := range rows {
+
+		if _, known := counts[row.Type]; known {
+			counts[row.Type] = row.Count
+		}
+	}
+	return counts, nil
+}
+
+// markRead sets read_at to now on each of ids that is userID's and still
+// unread, and returns every one of ids that is userID's, read before or not.
+// The others are logged and left out. ids must not repeat: a match count equal
+// to len(ids) is what skips looking up which ones matched.
+func markRead(ctx context.Context, userID string, ids []bson.ObjectID, now time.Time) ([]bson.ObjectID, error) {
+
+	owned := bson.M{"_id": bson.M{"$in": ids}, "user_id": userID}
+	keepFirstRead := bson.A{bson.M{"$set": bson.M{"read_at": bson.M{"$ifNull": bson.A{"$read_at", now}}}}}
+	result, err := Collection.UpdateMany(ctx, owned, keepFirstRead)
+	if err != nil {
+		return nil, fmt.Errorf("marking notifications read: %w", err)
+	}
+
+	if result.MatchedCount == int64(len(ids)) {
+		return ids, nil
+	}
+
+	found, err := Collection.Find(ctx, owned, options.Find().SetProjection(bson.M{"_id": 1}))
+	if err != nil {
+		return nil, fmt.Errorf("finding the notifications marked read: %w", err)
+	}
+
+	var matched []struct {
+		ID bson.ObjectID `bson:"_id"`
+	}
+	if err := found.All(ctx, &matched); err != nil {
+		return nil, fmt.Errorf("reading the notifications marked read: %w", err)
+	}
+
+	isOwned := make(map[bson.ObjectID]bool, len(matched))
+	for _, n := range matched {
+		isOwned[n.ID] = true
+	}
+
+	read := make([]bson.ObjectID, 0, len(matched))
+	var others []string
+	for _, id := range ids {
+
+		if isOwned[id] {
+			read = append(read, id)
+		} else {
+			others = append(others, id.Hex())
+		}
+	}
+
+	log.Printf("------ Warning: user [%s] marked read notifications that aren't theirs, left out: %s ------", userID, strings.Join(others, ", "))
+	return read, nil
 }
 
 // findPendingUpdateKeys returns the keys of the pending-update notifications
