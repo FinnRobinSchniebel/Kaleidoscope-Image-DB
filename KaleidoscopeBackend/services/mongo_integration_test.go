@@ -3,6 +3,8 @@
 package services
 
 import (
+	"Kaleidoscopedb/Backend/KaleidoscopeBackend/imageset"
+	"Kaleidoscopedb/Backend/KaleidoscopeBackend/notification"
 	"Kaleidoscopedb/Backend/KaleidoscopeBackend/testdb"
 	"context"
 	"errors"
@@ -13,15 +15,19 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
-// useServicesTestDatabase points ServicesDb and RegistrationsDb at a throwaway
+// useServicesTestDatabase points ServicesDb, RegistrationsDb, and the image set
+// and notification collections a disconnect's reset writes, at a throwaway
 // database until the test ends.
 func useServicesTestDatabase(t *testing.T) {
 
 	t.Helper()
 	db := testdb.CreateDatabase(t)
-	oldServices, oldRegistrations := ServicesDb, RegistrationsDb
+	oldServices, oldRegistrations, oldSets, oldNotifications := ServicesDb, RegistrationsDb, imageset.Collection, notification.Collection
 	ServicesDb, RegistrationsDb = db.Collection("services"), db.Collection("serviceRegistrations")
-	t.Cleanup(func() { ServicesDb, RegistrationsDb = oldServices, oldRegistrations })
+	imageset.Collection, notification.Collection = db.Collection("imagesets"), db.Collection("notifications")
+	t.Cleanup(func() {
+		ServicesDb, RegistrationsDb, imageset.Collection, notification.Collection = oldServices, oldRegistrations, oldSets, oldNotifications
+	})
 }
 
 // loadServiceEntry returns userID's stored service entry, or nil when there is none.

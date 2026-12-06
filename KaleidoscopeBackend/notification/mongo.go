@@ -1,6 +1,7 @@
 package notification
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -147,6 +148,55 @@ func listNotifications(ctx context.Context, userID string, q listQuery) (notific
 	return page, nil
 }
 
+// checkPending marks invalid the page's pending notifications that can no
+// longer be acted on: superseded ones (findSupersededPendingUpdates) and those
+// Validator rejects. The page shows the result. A failed check is logged, and
+// what the other found is still written.
+func (p *notificationPage) checkPending(ctx context.Context, userID string) {
+
+	var pending []Notification
+	for _, n := range p.Notifications {
+
+		if n.Status == StatusPending {
+			pending = append(pending, n)
+		}
+	}
+
+	if len(pending) == 0 {
+		return
+	}
+
+	invalid, err := findSupersededPendingUpdates(ctx, userID, pending)
+	if err != nil {
+		log.Printf("------ Warning: looking for newer pending updates of user [%s]: %s ------", userID, err)
+	}
+
+	if Validator != nil {
+
+		rejected, err := Validator.FindInvalidNotifications(ctx, userID, pending)
+		if err != nil {
+			log.Printf("------ Warning: checking user [%s]'s pending notifications: %s ------", userID, err)
+		}
+		invalid = append(invalid, rejected...)
+	}
+
+	var stale []*Notification
+	for i := range p.Notifications {
+
+		if slices.Contains(invalid, p.Notifications[i].ID) {
+			stale = append(stale, &p.Notifications[i])
+		}
+	}
+
+	if len(stale) == 0 {
+		return
+	}
+
+	if err := invalidateNotifications(ctx, stale, time.Now().UTC().Truncate(time.Millisecond)); err != nil {
+		log.Printf("------ Warning: invalidating user [%s]'s notifications: %s ------", userID, err)
+	}
+}
+
 // countUnreadByType returns how many of userID's notifications are unread and
 // not invalid, per known type, with every known type included. Unknown types
 // aren't counted, matching the list.
@@ -248,6 +298,18 @@ func markRead(ctx context.Context, userID string, ids []bson.ObjectID, now time.
 	return read, nil
 }
 
+// ValidityChecker judges pending notifications against state outside this
+// package.
+type ValidityChecker interface {
+	// FindInvalidNotifications returns the IDs among pending, all in status
+	// pending, that can no longer be acted on.
+	FindInvalidNotifications(ctx context.Context, userID string, pending []Notification) ([]bson.ObjectID, error)
+}
+
+// Validator is set in main.go to imageset's check of the sets notifications
+// name; nil checks nothing.
+var Validator ValidityChecker
+
 // findPendingUpdateKeys returns the keys of the pending-update notifications
 // still pending for setIDs.
 func findPendingUpdateKeys(ctx context.Context, setIDs []bson.ObjectID) ([]PendingUpdateKey, error) {
@@ -318,6 +380,74 @@ func findLivePendingImageUpdates(ctx context.Context, userID string, keys []Pend
 	return live, nil
 }
 
+// findSupersededPendingUpdates returns the pending updates among pending that a
+// newer pending one for the same key supersedes, newer by created_at, then _id
+// (the list's order). The newer one may be on another page.
+func findSupersededPendingUpdates(ctx context.Context, userID string, pending []Notification) ([]bson.ObjectID, error) {
+
+	var keys []PendingUpdateKey
+	for _, n := range pending {
+
+		if update, ok := n.Payload.(PendingImageUpdate); ok {
+			keys = append(keys, update.PendingUpdateKey)
+		}
+	}
+
+	live, err := findLivePendingImageUpdates(ctx, userID, keys)
+	if err != nil {
+		return nil, err
+	}
+
+	newest := make(map[PendingUpdateKey]storedPendingImageUpdate, len(live))
+	for _, n := range live {
+
+		if n.Status != StatusPending {
+			continue
+		}
+
+		latest, seen := newest[n.Payload.PendingUpdateKey]
+		if !seen || n.CreatedAt.After(latest.CreatedAt) || (n.CreatedAt.Equal(latest.CreatedAt) && bytes.Compare(n.ID[:], latest.ID[:]) > 0) {
+			newest[n.Payload.PendingUpdateKey] = n
+		}
+	}
+
+	var superseded []bson.ObjectID
+	for _, n := range pending {
+
+		update, ok := n.Payload.(PendingImageUpdate)
+		if !ok {
+			continue
+		}
+
+		if latest, found := newest[update.PendingUpdateKey]; found && latest.ID != n.ID {
+			superseded = append(superseded, n.ID)
+		}
+	}
+	return superseded, nil
+}
+
+// invalidateNotifications marks each of stale invalid while it's still pending
+// with the updated_at it was read with, and updates the ones that landed in
+// place; one changed since is left as read. A failure doesn't stop the rest.
+func invalidateNotifications(ctx context.Context, stale []*Notification, now time.Time) error {
+
+	var errs []error
+	for _, n := range stale {
+
+		unchanged := bson.M{"_id": n.ID, "user_id": n.UserID, "status": StatusPending, "updated_at": n.UpdatedAt}
+		result, err := Collection.UpdateOne(ctx, unchanged, bson.M{"$set": bson.M{"status": StatusInvalid, "updated_at": now}})
+		if err != nil {
+			errs = append(errs, fmt.Errorf("invalidating notification %s: %w", n.ID.Hex(), err))
+			continue
+		}
+
+		if result.MatchedCount == 1 {
+			n.Status, n.UpdatedAt = StatusInvalid, now
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // settleOnePendingImageUpdate makes n follow its copy to sets: with none it's
 // invalidated; otherwise it's retargeted to sets[0], unless its own set is among
 // them, and every other set gets a copy keeping its status and dates. Writes
@@ -386,6 +516,18 @@ func SettlePendingImageUpdates(ctx context.Context, userID string, locations map
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// InvalidatePendingImageUpdates invalidates userID's pending-update
+// notifications still pending for service; accepted and declined ones keep
+// their status.
+func InvalidatePendingImageUpdates(ctx context.Context, userID, service string) error {
+
+	stillPending := bson.M{"user_id": userID, "type": TypePendingImageUpdate, "status": StatusPending, "payload.service": service}
+	if _, err := Collection.UpdateMany(ctx, stillPending, bson.M{"$set": bson.M{"status": StatusInvalid, "updated_at": time.Now()}}); err != nil {
+		return fmt.Errorf("invalidating pending %s image updates: %w", service, err)
+	}
+	return nil
 }
 
 // UserPendingImageUpdate is a pending-update payload and the user it's

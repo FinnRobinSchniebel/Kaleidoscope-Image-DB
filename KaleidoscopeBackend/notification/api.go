@@ -114,7 +114,8 @@ func parseNotificationIDs(raw []string) ([]bson.ObjectID, error) {
 }
 
 // ListNotificationsHandler serves GET /api/notifications: one page of the
-// caller's notifications, newest first.
+// caller's notifications, newest first, its pending ones checked first
+// (checkPending).
 func ListNotificationsHandler(c *fiber.Ctx) error {
 
 	userID := c.Locals("UserID").(string)
@@ -132,6 +133,8 @@ func ListNotificationsHandler(c *fiber.Ctx) error {
 		log.Printf("------ Warning: listing notifications for user [%s]: %s ------", userID, err)
 		return c.Status(fiber.StatusInternalServerError).SendString("couldn't list notifications")
 	}
+
+	page.checkPending(c.UserContext(), userID)
 	return c.JSON(page)
 }
 

@@ -7,6 +7,24 @@ import (
 	"time"
 )
 
+// cancelledOnceLocked is a context whose Err reports a cancel while user's set
+// lock is held, as if cancelled the moment the lock was taken.
+type cancelledOnceLocked struct {
+	context.Context
+	user string
+}
+
+func (c cancelledOnceLocked) Err() error {
+
+	mu := findUserSetLock(c.user)
+	if !mu.TryLock() {
+		return context.Canceled
+	}
+
+	mu.Unlock()
+	return nil
+}
+
 func TestLockUserSetsPerUser(t *testing.T) {
 	unlockFirst := LockUserSets("lock-test-user1")
 
@@ -110,5 +128,21 @@ func TestLockUserSetsOrPause(t *testing.T) {
 		t.Error("a cancelled task took the lock")
 	} else {
 		freeLock.Unlock()
+	}
+
+	//a task cancelled the moment it takes a free lock hands it straight back
+	atLock := cancelledOnceLocked{Context: WithPause(context.Background(), func(context.Context) error {
+		t.Error("a task cancelled at the lock paused")
+		return nil
+	}), user: "pause-test-cancel-at-lock"}
+	if _, err := lockUserSetsOrPause(atLock, "pause-test-cancel-at-lock"); !errors.Is(err, context.Canceled) || errors.Is(err, ErrLibraryBusy) {
+		t.Errorf("cancelled at the lock: err %v, want the cancellation and not busy", err)
+	}
+
+	cancelledLock := findUserSetLock("pause-test-cancel-at-lock")
+	if !cancelledLock.TryLock() {
+		t.Error("a task cancelled at the lock kept it")
+	} else {
+		cancelledLock.Unlock()
 	}
 }

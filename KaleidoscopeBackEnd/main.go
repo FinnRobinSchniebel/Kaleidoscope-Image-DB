@@ -137,6 +137,7 @@ func ConnectDB() {
 	notification.Collection = db.Collection(notificationDbName)
 	imageset.LowResPathAppend = LowResPathAppend
 	imageset.Tagger = tagging.AutoTagFunc{}
+	notification.Validator = imageset.NotificationValidator{}
 	services.RegistrationHook = tagging.RegistrationHookFunc{}
 	authutil.TagProvisioner = tagging.SystemTagProvisionerFunc{}
 

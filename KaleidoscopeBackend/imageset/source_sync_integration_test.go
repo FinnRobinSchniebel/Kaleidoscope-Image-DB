@@ -1165,3 +1165,107 @@ func TestWriteEachSetHoldingSourceRereads(t *testing.T) {
 		t.Errorf("a source no set holds: %v, want ErrSourceNotStored", err)
 	}
 }
+
+func TestResetPendingImageChanges(t *testing.T) {
+
+	useTestDatabase(t, fakeTagger{})
+	ctx := context.Background()
+	dated, checked, published := time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC), time.Date(2026, 11, 20, 9, 0, 0, 0, time.UTC), time.Date(2026, 11, 21, 9, 0, 0, 0, time.UTC)
+
+	copyOf := func(name, id string, state ImageChangeState) SourceInfo {
+		return SourceInfo{Name: name, SourceID: id, ImageChangeState: state, Date: dated, LastChecked: checked, Untracked: true}
+	}
+
+	a, b, c, v := bson.NewObjectID(), bson.NewObjectID(), bson.NewObjectID(), bson.NewObjectID()
+	insertSets(t,
+		ImageSetMongo{ID: a, KscopeUserId: "userU", Sources: []SourceInfo{copyOf("pixiv", "1", ImageChangePending), copyOf("pixiv", "2", ImageChangeDeclined), copyOf("zipsrc", "1", ImageChangePending)}},
+		ImageSetMongo{ID: b, KscopeUserId: "userU", Sources: []SourceInfo{copyOf("pixiv", "3", ImageChangePending)}},
+		ImageSetMongo{ID: c, KscopeUserId: "userU", Sources: []SourceInfo{copyOf("pixiv", "4", ImageChangeNone)}},
+		ImageSetMongo{ID: v, KscopeUserId: "userV", Sources: []SourceInfo{copyOf("pixiv", "1", ImageChangePending)}},
+	)
+
+	//a notification of typ for user, published at created
+	store := func(user string, typ notification.Type, payload notification.Payload, status notification.Status, created time.Time) bson.ObjectID {
+
+		t.Helper()
+		n := notification.Notification{ID: bson.NewObjectID(), UserID: user, Type: typ, CreatedAt: created, UpdatedAt: created, Status: status, Payload: payload}
+		if _, err := notification.Collection.InsertOne(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+		return n.ID
+	}
+
+	update := func(setID bson.ObjectID, service, sourceID string) notification.Payload {
+		return notification.PendingImageUpdate{PendingUpdateKey: notification.PendingUpdateKey{SetID: setID, Service: service, SourceID: sourceID}}
+	}
+
+	loadNotification := func(id bson.ObjectID) notification.Notification {
+
+		t.Helper()
+		var n notification.Notification
+		if err := notification.Collection.FindOne(ctx, bson.M{"_id": id}).Decode(&n); err != nil {
+			t.Fatalf("loading notification %s: %v", id.Hex(), err)
+		}
+		return n
+	}
+
+	pendingA := store("userU", notification.TypePendingImageUpdate, update(a, "pixiv", "1"), notification.StatusPending, published)
+	pendingB := store("userU", notification.TypePendingImageUpdate, update(b, "pixiv", "3"), notification.StatusPending, published)
+	acceptedB := store("userU", notification.TypePendingImageUpdate, update(b, "pixiv", "3"), notification.StatusAccepted, dated)
+	declinedA := store("userU", notification.TypePendingImageUpdate, update(a, "pixiv", "2"), notification.StatusDeclined, published)
+	otherService := store("userU", notification.TypePendingImageUpdate, update(a, "zipsrc", "1"), notification.StatusPending, published)
+	suggestion := store("userU", notification.TypeSuggestedMerge, notification.SuggestedMerge{SetID: c}, notification.StatusPending, published)
+	userV := store("userV", notification.TypePendingImageUpdate, update(v, "pixiv", "1"), notification.StatusPending, published)
+
+	//each copy's state, and its Date, LastChecked and Untracked unchanged
+	wantCopies := func(step string, set bson.ObjectID, states ...ImageChangeState) {
+
+		t.Helper()
+		got := loadSet(t, set)
+		for i, src := range got.Sources {
+
+			if src.ImageChangeState != states[i] || !src.Date.Equal(dated) || !src.LastChecked.Equal(checked) || !src.Untracked {
+				t.Errorf("%s: set %s's %s/%s is %q (date %v, checked %v, untracked %t), want %q with the rest unchanged",
+					step, set.Hex(), src.Name, src.SourceID, src.ImageChangeState, src.Date, src.LastChecked, src.Untracked, states[i])
+			}
+		}
+	}
+
+	for _, step := range []string{"the reset", "a second reset"} {
+
+		if err := ResetPendingImageChanges(ctx, "userU", "pixiv"); err != nil {
+			t.Fatalf("%s: %v", step, err)
+		}
+
+		wantCopies(step, a, ImageChangeNone, ImageChangeDeclined, ImageChangePending)
+		wantCopies(step, b, ImageChangeNone)
+		wantCopies(step, c, ImageChangeNone)
+		wantCopies(step, v, ImageChangePending)
+
+		for _, id := range []bson.ObjectID{pendingA, pendingB} {
+
+			if got := loadNotification(id); got.Status != notification.StatusInvalid || !got.UpdatedAt.After(published) {
+				t.Errorf("%s: U's pending pixiv update %s is %q at %v, want invalid with updated_at moved", step, id.Hex(), got.Status, got.UpdatedAt)
+			}
+		}
+
+		kept := []struct {
+			name   string
+			id     bson.ObjectID
+			status notification.Status
+			at     time.Time
+		}{
+			{"B's older accepted update", acceptedB, notification.StatusAccepted, dated},
+			{"the declined update", declinedA, notification.StatusDeclined, published},
+			{"the other service's update", otherService, notification.StatusPending, published},
+			{"the suggestion", suggestion, notification.StatusPending, published},
+			{"userV's update", userV, notification.StatusPending, published},
+		}
+		for _, tt := range kept {
+
+			if got := loadNotification(tt.id); got.Status != tt.status || !got.UpdatedAt.Equal(tt.at) {
+				t.Errorf("%s: %s is %q at %v, want %q at %v", step, tt.name, got.Status, got.UpdatedAt, tt.status, tt.at)
+			}
+		}
+	}
+}

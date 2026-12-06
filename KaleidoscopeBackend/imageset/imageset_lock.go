@@ -55,7 +55,9 @@ func LockUserSets(userID string) (unlock func()) {
 // lockUserSetsOrPause takes userID's set lock like LockUserSets, except in a
 // scheduler task (ctx carries a pause function): while the lock is busy, the
 // task pauses and tries again when resumed. A task that gives up gets
-// ErrLibraryBusy; a cancelled ctx gets its own error and never takes the lock.
+// ErrLibraryBusy. A cancelled ctx gets its own error, never pauses and never
+// keeps the lock: it's checked after each try, so a cancel can't land between
+// the check and the lock.
 func lockUserSetsOrPause(ctx context.Context, userID string) (unlock func(), err error) {
 
 	mu := findUserSetLock(userID)
@@ -67,11 +69,16 @@ func lockUserSetsOrPause(ctx context.Context, userID string) (unlock func(), err
 
 	for {
 
+		locked := mu.TryLock()
 		if err := ctx.Err(); err != nil {
+
+			if locked {
+				mu.Unlock()
+			}
 			return nil, err
 		}
 
-		if mu.TryLock() {
+		if locked {
 			return mu.Unlock, nil
 		}
 

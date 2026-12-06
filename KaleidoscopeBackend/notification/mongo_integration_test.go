@@ -40,6 +40,15 @@ func storeNotification(t *testing.T, n Notification) bson.ObjectID {
 	return result.InsertedID.(bson.ObjectID)
 }
 
+// fakeValidator is a ValidityChecker that answers with find.
+type fakeValidator struct {
+	find func(pending []Notification) ([]bson.ObjectID, error)
+}
+
+func (v fakeValidator) FindInvalidNotifications(_ context.Context, _ string, pending []Notification) ([]bson.ObjectID, error) {
+	return v.find(pending)
+}
+
 func TestSettlePendingImageUpdates(t *testing.T) {
 
 	db := testdb.CreateDatabase(t)
@@ -456,4 +465,192 @@ func TestMarkRead(t *testing.T) {
 	if got := load(d); !got.ReadAt.IsZero() {
 		t.Errorf("c. user2's D was marked read at %v", got.ReadAt)
 	}
+}
+
+func TestCheckPendingNotifications(t *testing.T) {
+
+	useNotificationsTestDatabase(t)
+	ctx := context.Background()
+	base := time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC)
+	oldValidator := Validator
+	t.Cleanup(func() { Validator = oldValidator })
+
+	//stores payload for user in status at base plus minutes, read or not; IDs grow in call order
+	add := func(user string, payload Payload, status Status, minutes int, read bool) bson.ObjectID {
+
+		t.Helper()
+		created := base.Add(time.Duration(minutes) * time.Minute)
+		n := newNotification(user, payload, created)
+		n.ID, n.Status, n.ReadAt = bson.NewObjectID(), status, time.Time{}
+		if read {
+			n.ReadAt = created
+		}
+		return storeNotification(t, n)
+	}
+
+	newKey := func() PendingUpdateKey {
+		return PendingUpdateKey{SetID: bson.NewObjectID(), Service: "pixiv", SourceID: "7"}
+	}
+
+	update := func(key PendingUpdateKey) Payload { return PendingImageUpdate{key} }
+	suggestion := func() Payload { return SuggestedMerge{SetID: bson.NewObjectID()} }
+
+	load := func(id bson.ObjectID) Notification {
+
+		t.Helper()
+		var n Notification
+		if err := Collection.FindOne(ctx, bson.M{"_id": id}).Decode(&n); err != nil {
+			t.Fatalf("loading notification %s: %v", id.Hex(), err)
+		}
+		return n
+	}
+
+	//all of user's notifications as one page, only the unread ones when unreadOnly
+	listAll := func(user string, unreadOnly bool) notificationPage {
+
+		t.Helper()
+		q := listQuery{limit: 100}
+		if unreadOnly {
+			unread := false
+			q.filter.read = &unread
+		}
+
+		page, err := listNotifications(ctx, user, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return page
+	}
+
+	idsOf := func(notifications []Notification) map[bson.ObjectID]bool {
+
+		ids := make(map[bson.ObjectID]bool, len(notifications))
+		for _, n := range notifications {
+			ids[n.ID] = true
+		}
+		return ids
+	}
+
+	keyA, keyB, keyC, keyD, keyE, keyF := newKey(), newKey(), newKey(), newKey(), newKey(), newKey()
+	oldA := add("user1", update(keyA), StatusPending, 1, false)
+	newA := add("user1", update(keyA), StatusPending, 2, false)
+	lowB := add("user1", update(keyB), StatusPending, 3, false)
+	highB := add("user1", update(keyB), StatusPending, 3, false)
+	pendC := add("user1", update(keyC), StatusPending, 4, false)
+	declC := add("user1", update(keyC), StatusDeclined, 5, false)
+	declD := add("user1", update(keyD), StatusDeclined, 6, false)
+	pendD := add("user1", update(keyD), StatusPending, 7, false)
+	unreadE := add("user1", update(keyE), StatusPending, 8, false)
+	add("user1", update(keyE), StatusPending, 9, true)
+	mineF := add("user1", update(keyF), StatusPending, 10, false)
+	add("user2", update(keyF), StatusPending, 11, false)
+	receipt := add("user1", &ImportReport{Origin: "zip"}, "", 12, false)
+	declinedSugg := add("user1", suggestion(), StatusDeclined, 13, false)
+	invalidSugg := add("user1", suggestion(), StatusInvalid, 14, false)
+	sugg1 := add("user1", suggestion(), StatusPending, 15, false)
+	sugg2 := add("user1", suggestion(), StatusPending, 16, false)
+	moved := add("user1", suggestion(), StatusPending, 17, false)
+	handDeclined := add("user1", suggestion(), StatusPending, 18, false)
+
+	names := map[bson.ObjectID]string{
+		oldA: "a. A's older", newA: "a. A's newer", lowB: "a. B's lower ID", highB: "a. B's higher ID",
+		pendC: "a. C's pending, older than a declined one", declC: "a. C's declined", declD: "a. D's declined, older than a pending one",
+		pendD: "a. D's pending", unreadE: "a. E's unread, older than a read one off the page", mineF: "a. F, older than user2's",
+		receipt: "b. the receipt", declinedSugg: "b. the declined suggestion", invalidSugg: "b. the invalid suggestion",
+		sugg1: "b. the rejected suggestion", sugg2: "b. the kept suggestion", moved: "c. the retargeted one", handDeclined: "c. the hand-declined one",
+	}
+
+	//read=false leaves E's newer, read one off the page
+	page := listAll("user1", true)
+	before := make(map[bson.ObjectID]Notification, len(page.Notifications))
+	for _, n := range page.Notifications {
+		before[n.ID] = n
+	}
+
+	if len(before) != len(names) {
+		t.Fatalf("the page holds %d notifications, want %d", len(before), len(names))
+	}
+
+	//c. after the page was read: one retargeted (updated_at moved), one declined by hand (updated_at kept)
+	retargeted := base.Add(time.Hour)
+	if _, err := Collection.UpdateOne(ctx, bson.M{"_id": moved}, bson.M{"$set": bson.M{"updated_at": retargeted}}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := Collection.UpdateOne(ctx, bson.M{"_id": handDeclined}, bson.M{"$set": bson.M{"status": StatusDeclined}}); err != nil {
+		t.Fatal(err)
+	}
+
+	var given []Notification
+	Validator = fakeValidator{find: func(pending []Notification) ([]bson.ObjectID, error) {
+		given = pending
+		return []bson.ObjectID{sugg1, moved, handDeclined}, nil
+	}}
+	page.checkPending(ctx, "user1")
+
+	wantGiven := idsOf([]Notification{{ID: oldA}, {ID: newA}, {ID: lowB}, {ID: highB}, {ID: pendC}, {ID: pendD}, {ID: unreadE}, {ID: mineF},
+		{ID: sugg1}, {ID: sugg2}, {ID: moved}, {ID: handDeclined}})
+	if got := idsOf(given); !maps.Equal(got, wantGiven) {
+		t.Errorf("b. the hook was given %d notifications, want the page's %d pending ones", len(got), len(wantGiven))
+	}
+
+	invalidated := []bson.ObjectID{oldA, lowB, unreadE, sugg1}
+	for _, n := range page.Notifications {
+
+		stored, was := load(n.ID), before[n.ID]
+		switch {
+		case slices.Contains(invalidated, n.ID):
+			if stored.Status != StatusInvalid || n.Status != StatusInvalid || !stored.UpdatedAt.After(was.UpdatedAt) || !n.UpdatedAt.Equal(stored.UpdatedAt) || n.UpdatedAt.Location() != time.UTC {
+				t.Errorf("%s: stored %q at %v, page %q at %v; want both invalid at the same later UTC time", names[n.ID], stored.Status, stored.UpdatedAt, n.Status, n.UpdatedAt)
+			}
+
+		case n.ID == moved:
+			if stored.Status != StatusPending || !stored.UpdatedAt.Equal(retargeted) || n.Status != StatusPending {
+				t.Errorf("%s: stored %q at %v, page %q; want it left alone", names[n.ID], stored.Status, stored.UpdatedAt, n.Status)
+			}
+
+		case n.ID == handDeclined:
+			if stored.Status != StatusDeclined || !stored.UpdatedAt.Equal(was.UpdatedAt) || n.Status != StatusPending {
+				t.Errorf("%s: stored %q, page %q; want it left alone", names[n.ID], stored.Status, n.Status)
+			}
+
+		default:
+			if stored.Status != was.Status || !stored.UpdatedAt.Equal(was.UpdatedAt) || n.Status != was.Status || !n.UpdatedAt.Equal(was.UpdatedAt) {
+				t.Errorf("%s changed: stored %q at %v, page %q at %v; want %q at %v", names[n.ID], stored.Status, stored.UpdatedAt, n.Status, n.UpdatedAt, was.Status, was.UpdatedAt)
+			}
+		}
+	}
+
+	//d. a failing hook still lets the superseded one be written
+	keyH := newKey()
+	oldH := add("user3", update(keyH), StatusPending, 1, false)
+	newH := add("user3", update(keyH), StatusPending, 2, false)
+	Validator = fakeValidator{find: func([]Notification) ([]bson.ObjectID, error) { return nil, errors.New("the set check failed") }}
+	pageH := listAll("user3", false)
+	pageH.checkPending(ctx, "user3")
+	if load(oldH).Status != StatusInvalid || load(newH).Status != StatusPending {
+		t.Errorf("d. a failing hook: H's older %q, newer %q; want invalid and pending", load(oldH).Status, load(newH).Status)
+	}
+
+	//d. with no hook, only the superseded rule runs
+	keyI := newKey()
+	oldI := add("user4", update(keyI), StatusPending, 1, false)
+	add("user4", update(keyI), StatusPending, 2, false)
+	sugg4 := add("user4", suggestion(), StatusPending, 3, false)
+	Validator = nil
+	pageI := listAll("user4", false)
+	pageI.checkPending(ctx, "user4")
+	if load(oldI).Status != StatusInvalid || load(sugg4).Status != StatusPending {
+		t.Errorf("d. no hook: I's older %q, the suggestion %q; want invalid and pending", load(oldI).Status, load(sugg4).Status)
+	}
+
+	//e. nothing pending, nothing checked
+	add("user5", &ImportReport{Origin: "zip"}, "", 1, false)
+	add("user5", suggestion(), StatusDeclined, 2, false)
+	Validator = fakeValidator{find: func([]Notification) ([]bson.ObjectID, error) {
+		t.Error("e. the hook was called for a page with nothing pending")
+		return nil, nil
+	}}
+	pageE := listAll("user5", false)
+	pageE.checkPending(ctx, "user5")
 }

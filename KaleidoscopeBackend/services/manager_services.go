@@ -709,30 +709,47 @@ func (s *Scheduler) RemoveService(serviceName, userId string) error {
 	return err
 }
 
-// finishRegistrationChange runs RegistrationHook for userId's current
-// registration in serviceName, then records that registration. A failed or
-// panicking hook is logged and nothing is recorded. The caller holds the
-// pair's registration lock, or is the startup restore.
+// finishRegistrationChange finishes userId's current registration in
+// serviceName: a disconnect first resets the service's pending copies
+// (imageset.ResetPendingImageChanges), RegistrationHook runs either way, and the
+// registration is recorded only when both succeeded, so the next startup redoes
+// a failed one. Failures and panics are logged. The caller holds the pair's
+// registration lock, or is the startup restore.
 func (s *Scheduler) finishRegistrationChange(serviceName, userId string) {
 
-	defer logRecoveredPanic("a registration hook")
+	defer logRecoveredPanic("a registration change")
+	registered := s.IsUserRegistered(serviceName, userId)
+	finished := true
+
+	if !registered {
+
+		if err := imageset.ResetPendingImageChanges(context.Background(), userId, serviceName); err != nil {
+			log.Printf("------ Warning: resetting pending image changes for user [%s] service [%s]: %s ------", userId, serviceName, err)
+			finished = false
+		}
+	}
+
 	if RegistrationHook != nil {
 
 		if err := RegistrationHook.OnServiceRegistrationChanged(userId, serviceName); err != nil {
 			log.Printf("------ Warning: registration hook for user [%s] service [%s]: %s ------", userId, serviceName, err)
-			return
+			finished = false
 		}
 	}
 
-	if err := recordRegistration(userId, serviceName, s.IsUserRegistered(serviceName, userId)); err != nil {
+	if !finished {
+		return
+	}
+
+	if err := recordRegistration(userId, serviceName, registered); err != nil {
 		log.Printf("------ Warning: recording registration for user [%s] service [%s]: %s ------", userId, serviceName, err)
 	}
 }
 
 // finishRegistrationChangeInBackground runs finishRegistrationChange in a
-// goroutine holding the pair's registration lock, so the hook and its record
-// see one registration. Called with that lock held, it starts once the caller
-// releases it.
+// goroutine holding the pair's registration lock, so the reset, the hook and
+// the record see one registration. Called with that lock held, it starts once
+// the caller releases it.
 func (s *Scheduler) finishRegistrationChangeInBackground(serviceName, userId string) {
 
 	s.registrationTasks.Add(1)

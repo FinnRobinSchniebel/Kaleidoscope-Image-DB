@@ -437,6 +437,19 @@ func markSourceMissingInSet(set *ImageSetMongo, index int, checkedAt time.Time) 
 	return SourceWriteResult{SetID: set.ID, Kind: SourceMissingMark, Changed: !before.SourceMissing}
 }
 
+// ResetPendingImageChanges is for a disconnected service: it sets every pending
+// copy of userID's sources named service back to none (declined ones are kept),
+// then invalidates the user's pending updates for that service still pending.
+// Holds LockUserSets, so no copy flips between the two writes.
+func ResetPendingImageChanges(ctx context.Context, userID, service string) error {
+
+	defer LockUserSets(userID)()
+	if err := resetPendingSourceCopies(ctx, userID, service); err != nil {
+		return err
+	}
+	return notification.InvalidatePendingImageUpdates(ctx, userID, service)
+}
+
 // updateSourceFieldsAndSystemTags writes fields to the copy at
 // set.Sources[index] through updateSourceFields, guarded on stateRead. When the
 // copy's SourceMissing or Untracked differs from before, the set's system tags

@@ -228,4 +228,27 @@ func TestNotificationRoutes(t *testing.T) {
 	if status, body := sendRequest(t, userR, "POST", "/api/notifications/read", oversized); status != fiber.StatusRequestEntityTooLarge {
 		t.Errorf("e. a 9 KiB body: %d %s, want 413", status, body)
 	}
+
+	//f. the list checks its pending ones: a rejected update comes back invalid and leaves both counts
+	oldValidator := Validator
+	t.Cleanup(func() { Validator = oldValidator })
+	Validator = fakeValidator{find: func([]Notification) ([]bson.ObjectID, error) { return []bson.ObjectID{update}, nil }}
+
+	status, page, body = list(user1, "/api/notifications")
+	var entry map[string]any
+	for _, n := range page.Notifications {
+
+		if n["id"] == update.Hex() {
+			entry = n
+		}
+	}
+
+	if status != fiber.StatusOK || entry == nil || entry["status"] != string(StatusInvalid) {
+		t.Errorf("f. the list: %d %s, want the pending update invalid", status, body)
+	}
+
+	want[TypePendingImageUpdate] = 0
+	if unread, actionNeeded := counts(user1); !maps.Equal(unread, want) || actionNeeded != 1 {
+		t.Errorf("f. after the list invalidated the update, unread counts %v and action needed %d, want %v and 1", unread, actionNeeded, want)
+	}
 }

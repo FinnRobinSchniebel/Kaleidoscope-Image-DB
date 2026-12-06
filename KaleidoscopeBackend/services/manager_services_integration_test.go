@@ -3,6 +3,8 @@
 package services
 
 import (
+	"Kaleidoscopedb/Backend/KaleidoscopeBackend/imageset"
+	"Kaleidoscopedb/Backend/KaleidoscopeBackend/notification"
 	"context"
 	"errors"
 	"io"
@@ -512,5 +514,112 @@ func TestRestoreSkipsFinishingAfterFailedRead(t *testing.T) {
 
 	if calls := listener.callsFor("C"); len(calls) != 0 || countRegistrationEvents(t, "C") != 1 {
 		t.Errorf("listener calls %+v, %d events; want no finishing after a failed read", calls, countRegistrationEvents(t, "C"))
+	}
+}
+
+func TestDisconnectResetsPendingCopies(t *testing.T) {
+
+	useServicesTestDatabase(t)
+	ctx := context.Background()
+	const service, u = "fake", "reset-user-u"
+	s := NewScheduler()
+	s.RegisterProvider(&fakeProvider{name: service})
+	listener := installFakeListener(t, s, service)
+	creds := ExternalApiKeys{Key1: "k"}
+
+	change := func(step string, run func() error) {
+
+		t.Helper()
+		if err := run(); err != nil {
+			t.Fatalf("%s: %v", step, err)
+		}
+		s.registrationTasks.Wait()
+	}
+
+	//stores a set of u's holding one copy of the service in state
+	storeCopy := func(sourceID string, state imageset.ImageChangeState) bson.ObjectID {
+
+		t.Helper()
+		set := imageset.ImageSetMongo{ID: bson.NewObjectID(), KscopeUserId: u, Sources: []imageset.SourceInfo{{Name: service, SourceID: sourceID, ImageChangeState: state}}}
+		if _, err := imageset.Collection.InsertOne(ctx, set); err != nil {
+			t.Fatal(err)
+		}
+		return set.ID
+	}
+
+	stateOf := func(setID bson.ObjectID) imageset.ImageChangeState {
+
+		t.Helper()
+		var set imageset.ImageSetMongo
+		if err := imageset.Collection.FindOne(ctx, bson.M{"_id": setID}).Decode(&set); err != nil {
+			t.Fatal(err)
+		}
+		return set.Sources[0].ImageChangeState
+	}
+
+	disconnected := func() bool {
+
+		t.Helper()
+		events, err := findLatestRegistrations(service)
+		if err != nil {
+			t.Fatal(err)
+		}
+		event, ok := events[u]
+		return ok && !event.Connected
+	}
+
+	//a. a disconnect resets the pending copy and invalidates its notification, keeping the declined copy
+	change("a connect", func() error { return s.AddService(service, u, creds) })
+	pendingSet, declinedSet := storeCopy("1", imageset.ImageChangePending), storeCopy("2", imageset.ImageChangeDeclined)
+	key := notification.PendingUpdateKey{SetID: pendingSet, Service: service, SourceID: "1"}
+	if err := notification.Publish(u, notification.PendingImageUpdate{PendingUpdateKey: key}); err != nil {
+		t.Fatal(err)
+	}
+
+	change("a", func() error { return s.RemoveService(service, u) })
+	if pending, declined := stateOf(pendingSet), stateOf(declinedSet); pending != imageset.ImageChangeNone || declined != imageset.ImageChangeDeclined {
+		t.Errorf("a: the pending copy is %q and the declined one %q, want none and declined", pending, declined)
+	}
+
+	var stored notification.Notification
+	if err := notification.Collection.FindOne(ctx, bson.M{"payload.set_id": pendingSet}).Decode(&stored); err != nil || stored.Status != notification.StatusInvalid {
+		t.Errorf("a: the notification is %q (%v), want invalid", stored.Status, err)
+	}
+
+	if !disconnected() || len(listener.callsFor(u)) != 2 {
+		t.Errorf("a: latest event disconnected %t, %d listener calls; want disconnected and 2 calls", disconnected(), len(listener.callsFor(u)))
+	}
+
+	//b. a connect resets nothing
+	reconnectSet := storeCopy("3", imageset.ImageChangePending)
+	change("b", func() error { return s.AddService(service, u, creds) })
+	if got := stateOf(reconnectSet); got != imageset.ImageChangePending {
+		t.Errorf("b: after a connect the pending copy is %q, want pending", got)
+	}
+
+	//c. a failed reset still runs the hook but records nothing, and the restore finishes it
+	client, err := mongo.Connect(options.Client().ApplyURI("mongodb://127.0.0.1:1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := client.Disconnect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	sets := imageset.Collection
+	imageset.Collection = client.Database("unreachable").Collection("imagesets")
+	change("c", func() error { return s.RemoveService(service, u) })
+	imageset.Collection = sets
+
+	if n := countRegistrationEvents(t, u); n != 3 || len(listener.callsFor(u)) != 4 {
+		t.Errorf("c: %d events, %d listener calls; want the failed reset unrecorded (3 events) and the hook run (4 calls)", n, len(listener.callsFor(u)))
+	}
+
+	restored := NewScheduler()
+	restored.RegisterProvider(&fakeProvider{name: service})
+	restored.RestoreAllSchedules()
+	if got := stateOf(reconnectSet); got != imageset.ImageChangeNone || !disconnected() {
+		t.Errorf("c: after the restore the pending copy is %q and the latest event disconnected %t, want none and true", got, disconnected())
 	}
 }

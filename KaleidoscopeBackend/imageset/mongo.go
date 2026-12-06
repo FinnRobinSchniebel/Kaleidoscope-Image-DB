@@ -100,6 +100,28 @@ func bumpSourcesLastChecked(userID, name string, sourceIDs []string, checkedAt t
 	return nil
 }
 
+// resetPendingSourceCopies sets every pending copy of userID's sources named
+// name back to none, leaving the rest of each copy alone. The caller holds the
+// user's set lock.
+func resetPendingSourceCopies(ctx context.Context, userID, name string) error {
+
+	//the top-level state term lets the partial index on sources.image_change_state serve it
+	filter := bson.M{
+		"kscope_userid":              userID,
+		"sources.image_change_state": ImageChangePending,
+		"sources":                    bson.M{"$elemMatch": bson.M{"name": name, "image_change_state": ImageChangePending}},
+	}
+
+	arrayFilter := bson.M{"s.name": name, "s.image_change_state": ImageChangePending}
+	update := bson.M{"$set": bson.M{"sources.$[s].image_change_state": ImageChangeNone}}
+
+	opts := options.UpdateMany().SetArrayFilters([]any{arrayFilter})
+	if _, err := Collection.UpdateMany(ctx, filter, update, opts); err != nil {
+		return fmt.Errorf("resetting pending %s copies: %w", name, err)
+	}
+	return nil
+}
+
 // refreshUntagged recounts userID's Untagged tag after a write that changed
 // tags. The write has already landed, so a failure is only logged.
 func refreshUntagged(userID string) {
@@ -736,6 +758,30 @@ func loadOwnedSets(userID string, ids []bson.ObjectID) ([]ImageSetMongo, error) 
 		}
 	}
 	return ordered, nil
+}
+
+// loadSetReferences returns userID's sets among ids with only what the
+// notification check reads: each source's name, source ID and image-change
+// state, and the image IDs. Sets that are missing or not the user's are left
+// out.
+func loadSetReferences(ctx context.Context, userID string, ids []bson.ObjectID) ([]ImageSetMongo, error) {
+
+	//a nil list would be sent as $in: null, which MongoDB rejects
+	if len(ids) == 0 {
+		return nil, nil
+	}
+
+	projection := bson.M{"kscope_userid": 1, "sources.name": 1, "sources.source_id": 1, "sources.image_change_state": 1, "images.id": 1}
+	cursor, err := Collection.Find(ctx, ownedFilter(ids, userID, false), options.Find().SetProjection(projection))
+	if err != nil {
+		return nil, fmt.Errorf("loading image set references: %w", err)
+	}
+
+	var found []ImageSetMongo
+	if err := cursor.All(ctx, &found); err != nil {
+		return nil, fmt.Errorf("reading image set references: %w", err)
+	}
+	return found, nil
 }
 
 // isWritePossibleFromError reports whether a write that returned err may still have
