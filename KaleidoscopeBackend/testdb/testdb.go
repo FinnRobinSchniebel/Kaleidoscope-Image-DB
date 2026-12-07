@@ -24,13 +24,13 @@ import (
 var mongoHost = cmp.Or(os.Getenv("KSCOPE_TEST_MONGO_HOST"), "localhost:27017")
 
 // CreateDatabase connects with KSCOPE_TEST_MONGO_USER, KSCOPE_TEST_MONGO_PASSWORD
-// and KSCOPE_TEST_MONGO_HOST (default localhost:27017) and returns a new, empty
-// database that is dropped when the test ends. It fails the test when the user
-// isn't set.
-func CreateDatabase(t testing.TB) *mongo.Database {
+// and KSCOPE_TEST_MONGO_HOST (default localhost:27017), plus opts (such as a
+// command monitor), and returns a new, empty database that is dropped when the
+// test ends. It fails the test when the user isn't set.
+func CreateDatabase(t testing.TB, opts ...*options.ClientOptions) *mongo.Database {
 
 	t.Helper()
-	client := connectToTestMongo(t, mongoHost)
+	client := connectToTestMongo(t, mongoHost, opts...)
 
 	//an ObjectID, not a timestamp: test binaries of several packages run at once
 	db := client.Database("kscope_test_" + bson.NewObjectID().Hex())
@@ -42,9 +42,9 @@ func CreateDatabase(t testing.TB) *mongo.Database {
 	return db
 }
 
-// connectToTestMongo connects to host with the test credentials and pings it.
-// The client is disconnected when the test ends.
-func connectToTestMongo(t testing.TB, host string) *mongo.Client {
+// connectToTestMongo connects to host with the test credentials, plus opts, and
+// pings it. The client is disconnected when the test ends.
+func connectToTestMongo(t testing.TB, host string, opts ...*options.ClientOptions) *mongo.Client {
 
 	t.Helper()
 	user := os.Getenv("KSCOPE_TEST_MONGO_USER")
@@ -57,7 +57,7 @@ func connectToTestMongo(t testing.TB, host string) *mongo.Client {
 		User:   url.UserPassword(user, os.Getenv("KSCOPE_TEST_MONGO_PASSWORD")),
 		Host:   host,
 	}).String()
-	client, err := mongo.Connect(options.Client().ApplyURI(uri))
+	client, err := mongo.Connect(append([]*options.ClientOptions{options.Client().ApplyURI(uri)}, opts...)...)
 	if err != nil {
 		t.Fatalf("connecting to the test MongoDB: %v", err)
 	}

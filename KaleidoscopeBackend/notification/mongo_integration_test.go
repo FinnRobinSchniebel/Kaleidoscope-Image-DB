@@ -8,18 +8,21 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/event"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 // useNotificationsTestDatabase points Collection at a fresh test database with
-// the real indexes, until the test ends.
-func useNotificationsTestDatabase(t *testing.T) {
+// the real indexes, reached with opts, until the test ends.
+func useNotificationsTestDatabase(t *testing.T, opts ...*options.ClientOptions) {
 
 	t.Helper()
-	db := testdb.CreateDatabase(t)
+	db := testdb.CreateDatabase(t, opts...)
 	old := Collection
 	Collection = db.Collection("notifications")
 	t.Cleanup(func() { Collection = old })
@@ -653,4 +656,164 @@ func TestCheckPendingNotifications(t *testing.T) {
 	}}
 	pageE := listAll("user5", false)
 	pageE.checkPending(ctx, "user5")
+}
+
+func TestInvalidateNotifications(t *testing.T) {
+
+	var mu sync.Mutex
+	var sent []string
+	monitor := &event.CommandMonitor{Started: func(_ context.Context, e *event.CommandStartedEvent) {
+
+		if e.CommandName == "update" || e.CommandName == "find" {
+			mu.Lock()
+			defer mu.Unlock()
+			sent = append(sent, e.CommandName)
+		}
+	}}
+
+	useNotificationsTestDatabase(t, options.Client().SetMonitor(monitor))
+	ctx := context.Background()
+	base := time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC)
+	now := base.Add(24 * time.Hour)
+	otherTime := now.Add(time.Hour)
+
+	//the update and find commands sent since the last call, clearing them
+	takeSent := func() []string {
+
+		mu.Lock()
+		defer mu.Unlock()
+		got := sent
+		sent = nil
+		return got
+	}
+
+	//stores count pending suggestions for user and returns them as listed
+	listPending := func(user string, count int) []*Notification {
+
+		t.Helper()
+		for i := range count {
+			n := newNotification(user, SuggestedMerge{SetID: bson.NewObjectID()}, base.Add(time.Duration(i)*time.Minute))
+			n.ID, n.Status = bson.NewObjectID(), StatusPending
+			storeNotification(t, n)
+		}
+
+		page, err := listNotifications(ctx, user, listQuery{limit: 100})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		entries := make([]*Notification, len(page.Notifications))
+		for i := range page.Notifications {
+			entries[i] = &page.Notifications[i]
+		}
+		return entries
+	}
+
+	//sets fields on the stored notification id, as another writer would
+	change := func(id bson.ObjectID, fields bson.M) {
+
+		t.Helper()
+		if _, err := Collection.UpdateOne(ctx, bson.M{"_id": id}, bson.M{"$set": fields}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	load := func(id bson.ObjectID) Notification {
+
+		t.Helper()
+		var n Notification
+		if err := Collection.FindOne(ctx, bson.M{"_id": id}).Decode(&n); err != nil {
+			t.Fatalf("loading notification %s: %v", id.Hex(), err)
+		}
+		return n
+	}
+
+	//invalidates entries at now and returns the commands it sent
+	invalidate := func(entries []*Notification) ([]string, error) {
+
+		takeSent()
+		err := invalidateNotifications(ctx, entries, now)
+		return takeSent(), err
+	}
+
+	checkInvalidated := func(part string, n *Notification) {
+
+		t.Helper()
+		stored := load(n.ID)
+		if stored.Status != StatusInvalid || !stored.UpdatedAt.Equal(now) || n.Status != StatusInvalid || !n.UpdatedAt.Equal(now) {
+			t.Errorf("%s: stored %q at %v, entry %q at %v; want both invalid at %v", part, stored.Status, stored.UpdatedAt, n.Status, n.UpdatedAt, now)
+		}
+	}
+
+	//fails unless n's entry is still as read (was) and n is stored as status at updated
+	checkAsRead := func(part string, n *Notification, was Notification, status Status, updated time.Time) {
+
+		t.Helper()
+		stored := load(n.ID)
+		if stored.Status != status || !stored.UpdatedAt.Equal(updated) || n.Status != was.Status || !n.UpdatedAt.Equal(was.UpdatedAt) {
+			t.Errorf("%s: stored %q at %v, entry %q at %v; want stored %q at %v, entry %q at %v",
+				part, stored.Status, stored.UpdatedAt, n.Status, n.UpdatedAt, status, updated, was.Status, was.UpdatedAt)
+		}
+	}
+
+	//a. nothing stale, nothing sent
+	if commands, err := invalidate(nil); err != nil || len(commands) != 0 {
+		t.Errorf("a. empty: sent %v, err %v; want nothing sent and no error", commands, err)
+	}
+
+	//b. all unchanged: one update, and every one landed
+	entriesB := listPending("userB", 3)
+	if commands, err := invalidate(entriesB); err != nil || !slices.Equal(commands, []string{"update"}) {
+		t.Errorf("b. all unchanged: sent %v, err %v; want one update", commands, err)
+	}
+
+	for _, n := range entriesB {
+		checkInvalidated("b. all unchanged", n)
+	}
+
+	//c. mixed: one unchanged, one retargeted to exactly now, one invalidated by another writer
+	entriesC := listPending("userC", 3)
+	kept, retargeted, otherInvalid := entriesC[0], entriesC[1], entriesC[2]
+	wasRetargeted, wasOtherInvalid := *retargeted, *otherInvalid
+	change(retargeted.ID, bson.M{"updated_at": now})
+	change(otherInvalid.ID, bson.M{"status": StatusInvalid, "updated_at": otherTime})
+	if commands, err := invalidate(entriesC); err != nil || !slices.Equal(commands, []string{"update", "find"}) {
+		t.Errorf("c. mixed: sent %v, err %v; want one update, then one find", commands, err)
+	}
+
+	checkInvalidated("c. the unchanged one", kept)
+	checkAsRead("c. the one retargeted to now", retargeted, wasRetargeted, StatusPending, now)
+	checkAsRead("c. the one another writer invalidated", otherInvalid, wasOtherInvalid, StatusInvalid, otherTime)
+
+	//d. none landed: one update, no lookup
+	entriesD := listPending("userD", 2)
+	wasD := []Notification{*entriesD[0], *entriesD[1]}
+	for _, n := range entriesD {
+		change(n.ID, bson.M{"updated_at": otherTime})
+	}
+
+	if commands, err := invalidate(entriesD); err != nil || !slices.Equal(commands, []string{"update"}) {
+		t.Errorf("d. none landed: sent %v, err %v; want one update", commands, err)
+	}
+
+	for i, n := range entriesD {
+		checkAsRead("d. none landed", n, wasD[i], StatusPending, otherTime)
+	}
+
+	//e. the update applied but its reply lost: an error, and the entries as read
+	entriesE := listPending("userE", 2)
+	wasE := []Notification{*entriesE[0], *entriesE[1]}
+	direct := Collection
+	cutDB, cutNextReply := testdb.ConnectWithReplyCut(t, direct.Database().Name())
+	Collection = cutDB.Collection(direct.Name())
+	cutNextReply()
+	err := invalidateNotifications(ctx, entriesE, now)
+	Collection = direct
+	if err == nil {
+		t.Error("e. reply lost: no error, want the lost reply's")
+	}
+
+	for i, n := range entriesE {
+		checkAsRead("e. reply lost", n, wasE[i], StatusInvalid, now)
+	}
 }

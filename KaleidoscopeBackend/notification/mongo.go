@@ -188,10 +188,6 @@ func (p *notificationPage) checkPending(ctx context.Context, userID string) {
 		}
 	}
 
-	if len(stale) == 0 {
-		return
-	}
-
 	if err := invalidateNotifications(ctx, stale, time.Now().UTC().Truncate(time.Millisecond)); err != nil {
 		log.Printf("------ Warning: invalidating user [%s]'s notifications: %s ------", userID, err)
 	}
@@ -426,26 +422,66 @@ func findSupersededPendingUpdates(ctx context.Context, userID string, pending []
 	return superseded, nil
 }
 
-// invalidateNotifications marks each of stale invalid while it's still pending
-// with the updated_at it was read with, and updates the ones that landed in
-// place; one changed since is left as read. A failure doesn't stop the rest.
+// invalidateNotifications marks stale invalid in one write, each only while it's
+// still pending with the updated_at it was read with, and updates the ones that
+// landed in place; one changed since, or every one when it fails, is left as
+// read.
 func invalidateNotifications(ctx context.Context, stale []*Notification, now time.Time) error {
 
-	var errs []error
-	for _, n := range stale {
+	//MongoDB rejects an empty $or
+	if len(stale) == 0 {
+		return nil
+	}
 
-		unchanged := bson.M{"_id": n.ID, "user_id": n.UserID, "status": StatusPending, "updated_at": n.UpdatedAt}
-		result, err := Collection.UpdateOne(ctx, unchanged, bson.M{"$set": bson.M{"status": StatusInvalid, "updated_at": now}})
-		if err != nil {
-			errs = append(errs, fmt.Errorf("invalidating notification %s: %w", n.ID.Hex(), err))
-			continue
+	unchanged := make(bson.A, len(stale))
+	ids := make([]bson.ObjectID, len(stale))
+	for i, n := range stale {
+		unchanged[i] = bson.M{"_id": n.ID, "user_id": n.UserID, "updated_at": n.UpdatedAt}
+		ids[i] = n.ID
+	}
+
+	filter := bson.M{"status": StatusPending, "$or": unchanged}
+	result, err := Collection.UpdateMany(ctx, filter, bson.M{"$set": bson.M{"status": StatusInvalid, "updated_at": now}})
+	if err != nil {
+		return err
+	}
+
+	landed := make(map[bson.ObjectID]bool, len(stale))
+	switch result.MatchedCount {
+	case 0:
+		return nil
+
+	case int64(len(stale)):
+		for _, id := range ids {
+			landed[id] = true
 		}
 
-		if result.MatchedCount == 1 {
+	default:
+		invalidatedNow := bson.M{"_id": bson.M{"$in": ids}, "status": StatusInvalid, "updated_at": now}
+		found, err := Collection.Find(ctx, invalidatedNow, options.Find().SetProjection(bson.M{"_id": 1}))
+		if err != nil {
+			return fmt.Errorf("finding the ones invalidated: %w", err)
+		}
+
+		var matched []struct {
+			ID bson.ObjectID `bson:"_id"`
+		}
+		if err := found.All(ctx, &matched); err != nil {
+			return fmt.Errorf("finding the ones invalidated: %w", err)
+		}
+
+		for _, m := range matched {
+			landed[m.ID] = true
+		}
+	}
+
+	for _, n := range stale {
+
+		if landed[n.ID] {
 			n.Status, n.UpdatedAt = StatusInvalid, now
 		}
 	}
-	return errors.Join(errs...)
+	return nil
 }
 
 // settleOnePendingImageUpdate makes n follow its copy to sets: with none it's
