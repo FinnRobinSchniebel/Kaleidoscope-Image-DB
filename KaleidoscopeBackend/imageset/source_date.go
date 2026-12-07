@@ -4,7 +4,10 @@ import "time"
 
 // dayOnlyTimeOfDay marks a stored source date whose time of day is unknown,
 // e.g. a zip [Date]. No whole-second service timestamp can equal it, and
-// MongoDB keeps its milliseconds.
+// MongoDB keeps its milliseconds. note: the API sends it as stored and the
+// frontend detects day-only dates by this exact time
+// (TestGetImageInfoSendsDayOnlyMarker), so changing it needs a frontend change
+// and a migration of stored dates.
 const dayOnlyTimeOfDay = 17*time.Minute + 17*time.Millisecond
 
 // DayOnlyDate returns day's UTC calendar day, marked as day-only.
