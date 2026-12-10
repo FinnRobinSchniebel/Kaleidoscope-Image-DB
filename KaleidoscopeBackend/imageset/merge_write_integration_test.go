@@ -265,6 +265,56 @@ func TestImportResetsAndKeepsHeldCopies(t *testing.T) {
 	}
 }
 
+func TestImportOntoUntrackedCopy(t *testing.T) {
+
+	useTestDatabase(t, fakeTagger{})
+	volume := BackendVolumeLocation
+	BackendVolumeLocation = t.TempDir()
+	t.Cleanup(func() { BackendVolumeLocation = volume })
+	if err := os.MkdirAll(tempDir(), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	files := writeBlockPNGs(t, t.TempDir(), 2)
+	pages, err := PrepareImages(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const user = "untracked-copy-user"
+	ctx := context.Background()
+	checked := time.Date(2026, 10, 1, 9, 0, 0, 0, time.UTC)
+	japanMorning := time.Date(2026, 9, 4, 23, 0, 0, 0, time.UTC) //08:00 on the 5th in Japan
+
+	set := storeTestSet(t, user, "Synced", checked, pages...)
+	set.Sources = []SourceInfo{{Name: "pixiv", SourceID: "7", Title: "Synced", AttributedTo: imageIDs(set.Image), Date: japanMorning, LastChecked: checked, LastAppliedUpdate: checked, Untracked: true}}
+	insertSets(t, *set)
+
+	//the same version, dated with its Japan day
+	incoming := &ImageSetMongo{Title: "Same", Sources: []SourceInfo{{Name: "pixiv", SourceID: "7", Title: "Same", Date: DayOnlyDate(japanMorning.AddDate(0, 0, 1)), Untracked: true}}}
+	items := ProcessImageSet(ctx, incoming, files, user, "same")
+	if len(items) != 1 || items[0].Kind != notification.ItemUnchanged || items[0].SetID != set.ID {
+		t.Errorf("same day items %+v, want one unchanged item for the set", items)
+	}
+
+	stored := loadSet(t, set.ID)
+	if src := stored.Sources[0]; src.Title != "Synced" || stored.Title != "Synced" || !src.Date.Equal(japanMorning) || !src.Untracked {
+		t.Errorf("same day: set %q, copy %+v; want the synced title and exact date kept, still untracked", stored.Title, src)
+	}
+
+	newerDay := DayOnlyDate(japanMorning.AddDate(0, 0, 3))
+	incoming = &ImageSetMongo{Title: "Newer", Sources: []SourceInfo{{Name: "pixiv", SourceID: "7", Title: "Newer", Date: newerDay, Untracked: true}}}
+	items = ProcessImageSet(ctx, incoming, writeBlockPNGs(t, t.TempDir(), 2), user, "newer")
+	if len(items) != 1 || items[0].Kind != notification.ItemUpdated || items[0].SetID != set.ID || items[0].Reason != "matched an existing set" {
+		t.Errorf("newer items %+v, want one updated item for the set, matched an existing set", items)
+	}
+
+	stored = loadSet(t, set.ID)
+	if src := stored.Sources[0]; src.Title != "Newer" || stored.Title != "Newer" || !src.Date.Equal(newerDay) || !src.LastChecked.Equal(checked) || !src.Untracked {
+		t.Errorf("newer: set %q, copy %+v; want the zip's title and day, LastChecked %v kept, still untracked", stored.Title, src, checked)
+	}
+}
+
 func TestImportSuggestsNoSetBySourceAlone(t *testing.T) {
 
 	useTestDatabase(t, fakeTagger{})

@@ -13,14 +13,14 @@ import (
 // importAttachSource attaches incoming.Sources[0] to target, attributed to
 // attributed (its page order), and returns its index in target.Sources. The
 // same source keeps its other attributed images, with the winning copy's order
-// first (doesIncomingSourceInfoWin). It takes incoming's metadata unless
-// incoming is untracked and the stored copy isn't, and incoming's LastChecked
-// only when incoming is tracked; a held copy keeps its Date, and the copy stays
-// untracked only when both are. A new one is appended with its tags cleared,
-// for ProcessSourceTags to record. An empty Itype or Other is filled
-// from incoming. storedBefore is the same source's copy as it was before the
-// attach, its Tags cloned since ProcessSourceTags edits them in place; it is
-// zero for a new source.
+// first (doesIncomingSourceInfoWin). It takes incoming's metadata when incoming
+// is tracked, or when both copies are untracked and incoming's date is later
+// (compareSourceDates). It takes incoming's LastChecked only when incoming is
+// tracked; a held copy keeps its Date, and the copy stays untracked only when
+// both are. A new one is appended with its tags cleared, for ProcessSourceTags
+// to record. An empty Itype or Other is filled from incoming. storedBefore is
+// the same source's copy as it was before the attach, its Tags cloned since
+// ProcessSourceTags edits them in place; it is zero for a new source.
 func importAttachSource(target, incoming *ImageSetMongo, attributed []bson.ObjectID) (index int, isNew bool, storedBefore SourceInfo) {
 
 	source := incoming.Sources[0]
@@ -48,8 +48,8 @@ func importAttachSource(target, incoming *ImageSetMongo, attributed []bson.Objec
 
 		target.Sources[i].AttributedTo = mergeAttribution(rest, leading)
 
-		//an untracked copy never overwrites a tracked one's metadata
-		if !source.Untracked || stored.Untracked {
+		//an untracked import never overwrites a tracked copy, and an untracked one only from a later date
+		if !source.Untracked || (stored.Untracked && compareSourceDates(source.Date, stored.Date) > 0) {
 			applySourceMetadata(target, i, source)
 		}
 

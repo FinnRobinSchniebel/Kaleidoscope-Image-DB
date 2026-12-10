@@ -448,7 +448,8 @@ func mergeSourcesInto(plan mergePlan) (indexes []int, heldCopies []heldCopyChang
 
 // doesIncomingSourceInfoWin reports whether incoming, an absorbed set's or an
 // import's copy of stored's source, wins over stored. An untracked copy loses to
-// a tracked one. Dates compare as stored, so a day-only date beats an exact time
+// a tracked one. Two untracked copies compare dates with compareSourceDates; two
+// tracked ones compare them as stored, so a day-only date beats an exact time
 // earlier than 00:17 on its day. An import's copy has no LastAppliedUpdate, so
 // it loses a Date tie to an applied stored copy.
 func doesIncomingSourceInfoWin(stored, incoming SourceInfo) bool {
@@ -457,8 +458,13 @@ func doesIncomingSourceInfoWin(stored, incoming SourceInfo) bool {
 		return stored.Untracked
 	}
 
-	if !incoming.Date.Equal(stored.Date) {
-		return incoming.Date.After(stored.Date)
+	dateOrder := incoming.Date.Compare(stored.Date)
+	if stored.Untracked {
+		dateOrder = compareSourceDates(incoming.Date, stored.Date)
+	}
+
+	if dateOrder != 0 {
+		return dateOrder > 0
 	}
 
 	if !incoming.LastAppliedUpdate.Equal(stored.LastAppliedUpdate) {

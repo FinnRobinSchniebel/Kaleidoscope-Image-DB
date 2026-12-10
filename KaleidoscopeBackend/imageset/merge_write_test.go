@@ -154,6 +154,44 @@ func TestImportAttachSource(t *testing.T) {
 		t.Errorf("held copy %+v: want its Date kept, the zip's title applied and the state kept", src)
 	}
 
+	//a zip onto an untracked copy: only a later date applies its metadata
+	japanMorning := time.Date(2026, 9, 4, 23, 0, 0, 0, time.UTC)
+	zipDay := DayOnlyDate(japanMorning.AddDate(0, 0, 1))
+	byDate := []struct {
+		name             string
+		storedDate       time.Time
+		storedApplied    time.Time
+		zipDate          time.Time
+		wantTitle        string
+		wantDate         time.Time
+		wantAttributedTo []bson.ObjectID
+	}{
+		{"once-synced, the zip on the next UTC day", japanMorning, checked, zipDay, "Stored", japanMorning, []bson.ObjectID{imageA, imageB}},
+		{"once-synced, the zip two days later", japanMorning, checked, DayOnlyDate(japanMorning.AddDate(0, 0, 2)), "Zip", DayOnlyDate(japanMorning.AddDate(0, 0, 2)), []bson.ObjectID{imageB, imageA}},
+		{"day-only, the zip on the same day", zipDay, checked, zipDay, "Stored", zipDay, []bson.ObjectID{imageA, imageB}},
+		{"day-only, the zip the next day", zipDay, checked, zipDay.AddDate(0, 0, 1), "Zip", zipDay.AddDate(0, 0, 1), []bson.ObjectID{imageB, imageA}},
+		{"day-only, the zip a day earlier", zipDay, checked, zipDay.AddDate(0, 0, -1), "Stored", zipDay, []bson.ObjectID{imageA, imageB}},
+		{"undated, an undated zip", time.Time{}, checked, time.Time{}, "Stored", time.Time{}, []bson.ObjectID{imageA, imageB}},
+		{"undated, a dated zip", time.Time{}, checked, zipDay, "Zip", zipDay, []bson.ObjectID{imageB, imageA}},
+		//only a manual DB edit leaves a stored copy unapplied; the winner test's full tie then orders the zip first
+		{"day-only without LastAppliedUpdate, the zip on the same day", zipDay, time.Time{}, zipDay, "Stored", zipDay, []bson.ObjectID{imageB, imageA}},
+	}
+
+	for _, tc := range byDate {
+
+		target := &ImageSetMongo{Title: "Stored", Sources: []SourceInfo{{Name: "pixiv", SourceID: "7", Title: "Stored", AttributedTo: []bson.ObjectID{imageA}, Date: tc.storedDate, LastAppliedUpdate: tc.storedApplied, Untracked: true}}}
+		importAttachSource(target, &ImageSetMongo{Sources: []SourceInfo{{Name: "pixiv", SourceID: "7", Title: "Zip", Date: tc.zipDate, Untracked: true}}}, []bson.ObjectID{imageB, imageA})
+		src := target.Sources[0]
+
+		if src.Title != tc.wantTitle || !src.Date.Equal(tc.wantDate) || !src.Untracked {
+			t.Errorf("%s: title %q, Date %v, untracked %t; want %q, %v and untracked", tc.name, src.Title, src.Date, src.Untracked, tc.wantTitle, tc.wantDate)
+		}
+
+		if !slices.Equal(src.AttributedTo, tc.wantAttributedTo) {
+			t.Errorf("%s: attributed %v, want %v", tc.name, src.AttributedTo, tc.wantAttributedTo)
+		}
+	}
+
 	//a new source: appended with its tags cleared and its description joined
 	target = &ImageSetMongo{Itype: "manga", Description: "first", Sources: []SourceInfo{{Name: "upload", AttributedTo: []bson.ObjectID{imageA}}}}
 	incoming = &ImageSetMongo{Itype: "illust", Sources: []SourceInfo{{Name: "other", SourceID: "601", Description: "second", Tags: []SourceTag{{Default: "cat"}}}}}

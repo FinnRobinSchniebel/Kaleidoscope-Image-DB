@@ -42,3 +42,23 @@ func mergeSourceDate(stored, incoming time.Time) time.Time {
 		return incoming
 	}
 }
+
+// compareSourceDates compares two stored source dates like time.Time.Compare,
+// to the minute. A day-only and an exact date are equal when their UTC days are
+// at most one day apart, since the day-only date's time zone is unknown.
+func compareSourceDates(a, b time.Time) int {
+
+	if isDayOnly(a) == isDayOnly(b) {
+		return a.Truncate(time.Minute).Compare(b.Truncate(time.Minute))
+	}
+
+	aDay, bDay := DayOnlyDate(a), DayOnlyDate(b)
+	switch {
+	case aDay.After(bDay.AddDate(0, 0, 1)):
+		return 1
+	case aDay.Before(bDay.AddDate(0, 0, -1)):
+		return -1
+	default:
+		return 0
+	}
+}

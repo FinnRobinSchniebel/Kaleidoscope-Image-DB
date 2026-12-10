@@ -342,6 +342,10 @@ func TestDoesIncomingSourceInfoWin(t *testing.T) {
 
 	t1, t2 := time.Date(2026, 10, 1, 9, 0, 0, 0, time.UTC), time.Date(2026, 10, 2, 9, 0, 0, 0, time.UTC)
 	older, newer := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC), time.Date(2026, 9, 5, 12, 0, 0, 0, time.UTC)
+	early := time.Date(2026, 9, 5, 0, 10, 0, 0, time.UTC) //before the day-only marker's 00:17
+	japanMorning := time.Date(2026, 9, 4, 23, 0, 0, 0, time.UTC)
+	dayOnly, twoDaysLater := DayOnlyDate(early), DayOnlyDate(early.AddDate(0, 0, 2))
+	sameMinute := time.Date(2026, 9, 5, 12, 0, 55, 0, time.UTC)
 
 	//in the Date cases the later Date always goes with the earlier LastChecked
 	tests := []struct {
@@ -358,6 +362,13 @@ func TestDoesIncomingSourceInfoWin(t *testing.T) {
 		{"Date tie, incoming applied later", SourceInfo{LastChecked: t1, Date: older, LastAppliedUpdate: t1}, SourceInfo{LastChecked: t1, Date: older, LastAppliedUpdate: t2}, true},
 		{"full tie", SourceInfo{LastChecked: t1, Date: older, LastAppliedUpdate: t1}, SourceInfo{LastChecked: t1, Date: older, LastAppliedUpdate: t1}, true},
 		{"both untracked and equal", SourceInfo{Untracked: true, Date: older}, SourceInfo{Untracked: true, Date: older}, true},
+		{"both untracked, day-only on the exact date's day, stored applied later", SourceInfo{Untracked: true, Date: early, LastAppliedUpdate: t2}, SourceInfo{Untracked: true, Date: dayOnly, LastAppliedUpdate: t1}, false},
+		{"both untracked, day-only on the exact date's day, incoming applied later", SourceInfo{Untracked: true, Date: early, LastAppliedUpdate: t1}, SourceInfo{Untracked: true, Date: dayOnly, LastAppliedUpdate: t2}, true},
+		{"both untracked, day-only the UTC day after", SourceInfo{Untracked: true, Date: japanMorning, LastAppliedUpdate: t2}, SourceInfo{Untracked: true, Date: dayOnly, LastAppliedUpdate: t1}, false},
+		{"both untracked, day-only two days later", SourceInfo{Untracked: true, Date: early, LastAppliedUpdate: t2}, SourceInfo{Untracked: true, Date: twoDaysLater, LastAppliedUpdate: t1}, true},
+		{"both untracked, the same minute", SourceInfo{Untracked: true, Date: newer.Add(5 * time.Second), LastAppliedUpdate: t2}, SourceInfo{Untracked: true, Date: sameMinute, LastAppliedUpdate: t1}, false},
+		{"both untracked and undated, stored applied", SourceInfo{Untracked: true, LastAppliedUpdate: t1}, SourceInfo{Untracked: true}, false},
+		{"both tracked, day-only on the exact date's day", SourceInfo{LastChecked: t1, Date: early, LastAppliedUpdate: t2}, SourceInfo{LastChecked: t1, Date: dayOnly, LastAppliedUpdate: t1}, true},
 	}
 
 	for _, tc := range tests {

@@ -83,3 +83,44 @@ func TestMergeSourceDate(t *testing.T) {
 		}
 	}
 }
+
+func TestCompareSourceDates(t *testing.T) {
+
+	at := func(day, hour, minute, second int) time.Time {
+		return time.Date(2026, 8, day, hour, minute, second, 0, time.UTC)
+	}
+	dayOnly := DayOnlyDate(at(27, 0, 0, 0))
+
+	tests := []struct {
+		name string
+		a, b time.Time
+		want int
+	}{
+		{"exact, a minute earlier", at(27, 12, 0, 0), at(27, 12, 1, 0), -1},
+		{"exact, the same instant in another zone", at(27, 12, 0, 0), at(27, 12, 0, 0).In(jst), 0},
+		{"exact, the same minute", at(27, 12, 0, 5), at(27, 12, 0, 55), 0},
+		{"exact, across a minute boundary", at(27, 12, 0, 59), at(27, 12, 1, 0), -1},
+		{"day-only, the same day", dayOnly, DayOnlyDate(at(27, 15, 0, 0)), 0},
+		{"day-only, the next day", DayOnlyDate(at(28, 0, 0, 0)), dayOnly, 1},
+		{"day-only against an exact time on its day", dayOnly, at(27, 14, 30, 0), 0},
+		{"day-only against a Japan-morning post on its day", dayOnly, at(26, 23, 0, 0), 0},
+		{"day-only against the start of the day before", dayOnly, at(26, 0, 0, 0), 0},
+		{"day-only against the end of the day after", dayOnly, at(28, 23, 59, 59), 0},
+		{"day-only against the start of two days after", dayOnly, at(29, 0, 0, 0), -1},
+		{"day-only against the end of two days before", dayOnly, at(25, 23, 59, 59), 1},
+		{"zero against day-only", time.Time{}, dayOnly, -1},
+		{"zero against exact", time.Time{}, at(27, 12, 0, 0), -1},
+		{"zero against zero", time.Time{}, time.Time{}, 0},
+	}
+
+	for _, tt := range tests {
+
+		if got := compareSourceDates(tt.a, tt.b); got != tt.want {
+			t.Errorf("%s: compareSourceDates = %d, want %d", tt.name, got, tt.want)
+		}
+
+		if got := compareSourceDates(tt.b, tt.a); got != -tt.want {
+			t.Errorf("%s, reversed: compareSourceDates = %d, want %d", tt.name, got, -tt.want)
+		}
+	}
+}
