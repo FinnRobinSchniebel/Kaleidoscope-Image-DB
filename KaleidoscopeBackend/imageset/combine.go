@@ -477,8 +477,9 @@ func collapseMergedSourceBookkeeping(kept *SourceInfo, winner, loser SourceInfo)
 	kept.LastChecked = winner.LastChecked
 	kept.Untracked = winner.Untracked && loser.Untracked
 
-	// not missing wins, but an untracked loser doesn't count (it never beats a tracked winner)
-	kept.SourceMissing = winner.SourceMissing && (loser.SourceMissing || loser.Untracked)
+	// a missing mark stays unless a tracked copy that isn't missing contradicts it: an untracked copy never checked the source
+	seenAtSource := (!winner.SourceMissing && !winner.Untracked) || (!loser.SourceMissing && !loser.Untracked)
+	kept.SourceMissing = (winner.SourceMissing || loser.SourceMissing) && !seenAtSource
 
 	kept.LastImageUpdate = winner.LastImageUpdate
 	if loser.LastImageUpdate.After(kept.LastImageUpdate) {

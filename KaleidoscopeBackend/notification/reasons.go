@@ -13,6 +13,7 @@ var (
 	ErrServiceSettings      = errors.New("the service account settings are missing or invalid")
 	ErrServiceSignIn        = errors.New("couldn't sign in to the service")
 	ErrServiceRequest       = errors.New("couldn't load your bookmarks from the service")
+	ErrServiceLookup        = errors.New("couldn't look up the work on the service")
 	ErrDownloadFailed       = errors.New("couldn't download the images")
 	ErrImageTooLarge        = errors.New("an image is too large")
 	ErrSaveFailed           = errors.New("couldn't save the image set")
@@ -30,6 +31,7 @@ var userReasons = []error{
 	ErrServiceSettings,
 	ErrServiceSignIn,
 	ErrServiceRequest,
+	ErrServiceLookup,
 	ErrDownloadFailed,
 	ErrImageTooLarge,
 	ErrSaveFailed,

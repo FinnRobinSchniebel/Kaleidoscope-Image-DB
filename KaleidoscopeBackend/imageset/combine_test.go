@@ -402,6 +402,7 @@ func TestCollapseMergedSourceBookkeeping(t *testing.T) {
 		{"tracked winner missing, stamped untracked loser not", true, false, false, true, t1, true},
 		{"tracked winner not missing, untracked loser missing", false, true, false, true, unchecked, false},
 		{"both untracked, only the winner missing", true, false, true, true, unchecked, true},
+		{"both untracked, only the loser missing", false, true, true, true, t1, true},
 	}
 
 	for _, tc := range missing {

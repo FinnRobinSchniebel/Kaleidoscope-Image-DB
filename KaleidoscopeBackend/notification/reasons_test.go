@@ -11,7 +11,7 @@ import (
 
 func TestReasonFor(t *testing.T) {
 	sentinels := []error{
-		ErrServiceSettings, ErrServiceSignIn, ErrServiceRequest, ErrDownloadFailed,
+		ErrServiceSettings, ErrServiceSignIn, ErrServiceRequest, ErrServiceLookup, ErrDownloadFailed,
 		ErrImageTooLarge, ErrSaveFailed, ErrSuggestionSaveFailed, ErrLibraryAccess, ErrSyncStopped,
 	}
 	for _, sentinel := range sentinels {

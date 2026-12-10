@@ -147,6 +147,40 @@ func TestGetImageSetsBySourceIDsListsEverySet(t *testing.T) {
 	}
 }
 
+func TestFindSyncedSourceIDs(t *testing.T) {
+
+	useTestDatabase(t, fakeTagger{})
+	pixiv := func(id string) SourceInfo { return SourceInfo{Name: "pixiv", SourceID: id} }
+	withCopies := func(user string, sources ...SourceInfo) ImageSetMongo {
+		return ImageSetMongo{ID: bson.NewObjectID(), KscopeUserId: user, Sources: sources}
+	}
+
+	flagged, untracked, missing, lost := pixiv("2"), pixiv("3"), pixiv("4"), pixiv("5")
+	flagged.Untracked, untracked.Untracked = true, true
+	missing.SourceMissing = true
+	lost.Untracked, lost.SourceMissing = true, true
+
+	//work 9 goes in first and twice, so only the sort and the grouping give one 9 after 2
+	insertSets(t,
+		withCopies("user1", pixiv("9"), untracked),
+		withCopies("user1", pixiv("9")),
+		withCopies("user1", missing, lost),
+		withCopies("user1", flagged),
+		withCopies("user1", pixiv("2")),
+		withCopies("user1", SourceInfo{Name: "zip", SourceID: "6"}),
+		withCopies("user2", pixiv("7")),
+	)
+
+	ids, err := FindSyncedSourceIDs(context.Background(), "user1", "pixiv")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if want := []string{"2", "9"}; !slices.Equal(ids, want) {
+		t.Errorf("ids %v, want %v: the user's pixiv works with a copy neither untracked nor missing, each once, ascending", ids, want)
+	}
+}
+
 func TestSourceWritersUpdateEverySet(t *testing.T) {
 
 	recomputed := 0
@@ -200,10 +234,10 @@ func TestSourceWritersUpdateEverySet(t *testing.T) {
 		t.Errorf("stored titles %q and %q, want New in both sets", a.Sources[0].Title, b.Sources[1].Title)
 	}
 
-	results, err = MarkSourceMissing(ctx, "user1", "pixiv", "1", now)
+	results, err = MarkSourceMissing(ctx, "user1", "pixiv", "1", false, now)
 	expectChanged("missing mark", results, err, true, SourceMissingMark)
 	expectRecomputed("missing mark", 2)
-	results, err = MarkSourceMissing(ctx, "user1", "pixiv", "1", now)
+	results, err = MarkSourceMissing(ctx, "user1", "pixiv", "1", false, now)
 	expectChanged("repeated missing mark", results, err, false, SourceMissingMark)
 	expectRecomputed("repeated missing mark", 0)
 
@@ -245,7 +279,7 @@ func TestSourceWritersUpdateEverySet(t *testing.T) {
 	}
 
 	//a missing mark still applies to a held copy, through the guard on the state it read
-	results, err = MarkSourceMissing(ctx, "user1", "pixiv", "1", now)
+	results, err = MarkSourceMissing(ctx, "user1", "pixiv", "1", false, now)
 	expectChanged("missing mark on held copies", results, err, true, SourceMissingMark)
 	expectRecomputed("missing mark on held copies", 2)
 	expectNotified("missing mark on held copies")
@@ -504,7 +538,7 @@ func TestSyncWritesClearUntracked(t *testing.T) {
 		t.Error("pending copy is tracked, want it still untracked while held")
 	}
 
-	if _, err := MarkSourceMissing(context.Background(), "user1", "pixiv", "2", time.Now()); err != nil {
+	if _, err := MarkSourceMissing(context.Background(), "user1", "pixiv", "2", false, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -513,7 +547,7 @@ func TestSyncWritesClearUntracked(t *testing.T) {
 	}
 
 	recomputed = 0
-	results, err = MarkSourceMissing(context.Background(), "user1", "pixiv", "3", time.Now())
+	results, err = MarkSourceMissing(context.Background(), "user1", "pixiv", "3", false, time.Now())
 	if err != nil || len(results) != 1 {
 		t.Fatalf("%+v, %v; want one result", results, err)
 	}
@@ -524,6 +558,69 @@ func TestSyncWritesClearUntracked(t *testing.T) {
 
 	if src := loadSet(t, lost).Sources[0]; src.Untracked || !src.SourceMissing {
 		t.Errorf("missing, flagged copy %+v: want it tracked and missing", src)
+	}
+}
+
+func TestMarkSourceUntracked(t *testing.T) {
+
+	recomputed := 0
+	useTestDatabase(t, fakeTagger{onRecompute: func() { recomputed++ }})
+	tracked, pending, flagged, gone := bson.NewObjectID(), bson.NewObjectID(), bson.NewObjectID(), bson.NewObjectID()
+	checked := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
+	withCopy := func(id bson.ObjectID, sourceID string, state ImageChangeState, untracked bool) ImageSetMongo {
+		src := SourceInfo{Name: "pixiv", SourceID: sourceID, Title: "Art", LastChecked: checked, ImageChangeState: state, Untracked: untracked}
+		return ImageSetMongo{ID: id, KscopeUserId: "user1", Title: "Art", Sources: []SourceInfo{src}}
+	}
+	insertSets(t,
+		withCopy(tracked, "1", ImageChangeNone, false),
+		withCopy(pending, "1", ImageChangePending, false),
+		withCopy(flagged, "1", ImageChangeNone, true),
+		withCopy(gone, "2", ImageChangePending, false),
+	)
+
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	results, err := MarkSourceUntracked(context.Background(), "user1", "pixiv", "1", now)
+	if err != nil || len(results) != 3 {
+		t.Fatalf("%+v, %v; want a result for each set", results, err)
+	}
+
+	for _, r := range results {
+
+		wantChanged := r.SetID != flagged
+		if r.Err != nil || r.Kind != SourceUntrackedMark || r.Changed != wantChanged || r.Held != ImageChangeNone {
+			t.Errorf("set %s: %+v, want an untracked mark with Changed %t and no Held", r.SetID.Hex(), r, wantChanged)
+		}
+	}
+
+	if recomputed != 2 {
+		t.Errorf("system tags recomputed %d times, want 2, one per copy that flipped", recomputed)
+	}
+
+	for _, id := range []bson.ObjectID{tracked, pending, flagged} {
+
+		src := loadSet(t, id).Sources[0]
+		if !src.Untracked || src.SourceMissing || !src.LastChecked.Equal(now) {
+			t.Errorf("set %s: copy %+v, want it untracked, not missing, with LastChecked stamped", id.Hex(), src)
+		}
+	}
+
+	if state := loadSet(t, pending).Sources[0].ImageChangeState; state != ImageChangePending {
+		t.Errorf("pending copy's state %q, want it left pending", state)
+	}
+
+	//the sweep's missing mark: gone at the source and no longer bookmarked
+	recomputed = 0
+	results, err = MarkSourceMissing(context.Background(), "user1", "pixiv", "2", true, now)
+	if err != nil || len(results) != 1 || results[0].Err != nil || !results[0].Changed || recomputed != 1 {
+		t.Fatalf("%+v, %v, %d recomputes; want one changed result and one recompute", results, err, recomputed)
+	}
+
+	if src := loadSet(t, gone).Sources[0]; !src.SourceMissing || !src.Untracked || src.ImageChangeState != ImageChangeNone {
+		t.Errorf("gone copy %+v: want it missing and untracked, its state reset to none", src)
+	}
+
+	if _, err := MarkSourceUntracked(context.Background(), "user1", "pixiv", "3", now); !errors.Is(err, ErrSourceNotStored) {
+		t.Errorf("unknown source: %v, want ErrSourceNotStored", err)
 	}
 }
 

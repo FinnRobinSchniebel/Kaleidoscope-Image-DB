@@ -5,6 +5,8 @@ import (
 	"Kaleidoscopedb/Backend/KaleidoscopeBackend/notification"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -31,10 +33,68 @@ func TestBookmarkPageFailureStoresReason(t *testing.T) {
 	report := notification.NewImportReport(pixivServiceName)
 	done := func(err error) { report.Finish(notification.OutcomeFailed, err) }
 
-	processBookmarkPage(context.Background(), "user1", 1, pixiv.Public, 0, done)
+	processBookmarkPage(context.Background(), &pixivBookmarkSync{userId: "user1", pixivUID: 1, done: done, listed: make(map[string]bool)}, pixiv.Public, 0)
 
 	if report.Error != notification.ErrSyncStopped.Error() {
 		t.Errorf("report Error = %q, want only %q", report.Error, notification.ErrSyncStopped.Error())
+	}
+}
+
+// pixivTransportFunc answers HTTP requests in place of Pixiv.
+type pixivTransportFunc func(*http.Request) (*http.Response, error)
+
+func (f pixivTransportFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestIsPixivNotFound(t *testing.T) {
+
+	//go-pixiv sends every request through http.DefaultClient, so nothing here reaches Pixiv
+	oldTransport := http.DefaultClient.Transport
+	t.Cleanup(func() { http.DefaultClient.Transport = oldTransport })
+
+	detailStatus := http.StatusOK
+	http.DefaultClient.Transport = pixivTransportFunc(func(req *http.Request) (*http.Response, error) {
+
+		status, body := detailStatus, `{"illust":{"id":7}}`
+		if strings.HasSuffix(req.URL.Path, "/auth/token") {
+			status, body = http.StatusOK, `{"response":{"access_token":"a","refresh_token":"r","expires_in":3600}}`
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header), Request: req}, nil
+	})
+
+	app, err := newPixivApp("refresh")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		status int
+		want   bool
+	}{
+		{http.StatusNotFound, true},
+		{http.StatusInternalServerError, false},
+		{http.StatusForbidden, false},
+	} {
+
+		detailStatus = tc.status
+		_, err := app.IllustDetail(7)
+		if got := isPixivNotFound(err); got != tc.want {
+			t.Errorf("status %d: isPixivNotFound(%v) = %t, want %t", tc.status, err, got, tc.want)
+		}
+	}
+
+	detailStatus = http.StatusOK
+	if il, err := app.IllustDetail(7); err != nil || il.ID != 7 {
+		t.Errorf("status 200: %+v, %v; want work 7", il, err)
+	}
+
+	for _, err := range []error{
+		errors.New("failed to refresh token: auth failed with status 404: {}"),
+		fmt.Errorf("pixiv session: %w", errors.New("API error: 404 Not Found")),
+		nil,
+	} {
+		if isPixivNotFound(err) {
+			t.Errorf("isPixivNotFound(%v) = true, want false", err)
+		}
 	}
 }
 
@@ -150,7 +210,8 @@ func TestPixivWritesStopBeforeTheDB(t *testing.T) {
 	for _, tt := range tests {
 
 		writes := map[string][]notification.ItemResult{
-			"missing mark":    markPixivSourceMissing(tt.ctx, "pixiv-busy-user", 5),
+			"missing mark":    markPixivSourceMissing(tt.ctx, "pixiv-busy-user", 5, false),
+			"untracked mark":  markPixivSourceUntracked(tt.ctx, "pixiv-busy-user", 5),
 			"metadata update": applyPixivSourceUpdate(tt.ctx, "pixiv-busy-user", pixivSourceInfo(&pixivmodel.Illust{ID: 5}, false), nil),
 		}
 		for write, items := range writes {
@@ -178,7 +239,7 @@ func TestSavePixivIllustStoppedSync(t *testing.T) {
 
 func TestReportPixivSourceWrites(t *testing.T) {
 
-	ids := make([]bson.ObjectID, 12)
+	ids := make([]bson.ObjectID, 13)
 	for i := range ids {
 		ids[i] = bson.NewObjectID()
 	}
@@ -197,6 +258,7 @@ func TestReportPixivSourceWrites(t *testing.T) {
 		{SetID: ids[7], Kind: imageset.SourceAttribution, Changed: true},
 		{SetID: ids[8], Kind: imageset.SourcePendingFlip, Changed: true},
 		{SetID: ids[9], Kind: imageset.SourceMissingMark, Changed: true},
+		{SetID: ids[12], Kind: imageset.SourceUntrackedMark, Changed: true},
 		{SetID: bson.NewObjectID(), Kind: imageset.SourceMetadataUpdate},
 	}
 	want := []notification.ItemResult{
@@ -212,6 +274,7 @@ func TestReportPixivSourceWrites(t *testing.T) {
 		{Kind: notification.ItemUpdated, Ref: "7", SetID: ids[7], Reason: "matched pages already in the set"},
 		{Kind: notification.ItemPending, Ref: "7", SetID: ids[8], Reason: "the images changed at the source"},
 		{Kind: notification.ItemMissing, Ref: "7", SetID: ids[9]},
+		{Kind: notification.ItemUpdated, Ref: "7", SetID: ids[12], Reason: "no longer in your bookmarks"},
 	}
 
 	items := reportPixivSourceWrites("user1", "7", results)
@@ -225,7 +288,7 @@ func TestReportPixivSourceWrites(t *testing.T) {
 		}
 	}
 
-	unchanged := reportPixivSourceWrites("user1", "7", []imageset.SourceWriteResult{{SetID: ids[4], Kind: imageset.SourceMetadataUpdate}, {SetID: ids[5], Kind: imageset.SourceMissingMark}})
+	unchanged := reportPixivSourceWrites("user1", "7", []imageset.SourceWriteResult{{SetID: ids[4], Kind: imageset.SourceMetadataUpdate}, {SetID: ids[5], Kind: imageset.SourceMissingMark}, {SetID: ids[6], Kind: imageset.SourceUntrackedMark}})
 	if len(unchanged) != 1 || unchanged[0].Kind != notification.ItemUnchanged || !unchanged[0].SetID.IsZero() {
 		t.Errorf("nothing changed: %+v, want one unchanged item for the work", unchanged)
 	}

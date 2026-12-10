@@ -26,8 +26,11 @@ import (
 	"testing"
 	"time"
 
+	pixiv "github.com/ryohidaka/go-pixiv"
 	pixivmodel "github.com/ryohidaka/go-pixiv/models/appmodel"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 // fakeTagger changes no tags; ProcessSourceTags fails for failSetID's set.
@@ -681,4 +684,349 @@ func TestCheckPixivSourceImages(t *testing.T) {
 	stopped, cancel := context.WithCancel(ctx)
 	cancel()
 	expectItems("A, stopped", check(stopped, listingA), failed("11", notification.ErrSyncStopped))
+}
+
+func TestSweepRunsAfterTheLastPage(t *testing.T) {
+
+	db := testdb.CreateDatabase(t)
+	const user = "pixiv-sweep-user"
+	oldCollection, oldTagger := imageset.Collection, imageset.Tagger
+	oldEnqueue, oldList, oldFetch := enqueuePixivWorkTask, listPixivBookmarks, fetchPixivIllust
+	imageset.Collection, imageset.Tagger = db.Collection("imagesets"), fakeTagger{}
+	pixivSessions.Store(user, &PixivSession{})
+	t.Cleanup(func() {
+		imageset.Collection, imageset.Tagger = oldCollection, oldTagger
+		enqueuePixivWorkTask, listPixivBookmarks, fetchPixivIllust = oldEnqueue, oldList, oldFetch
+		pixivSessions.Delete(user)
+	})
+
+	//dated and tagged like the listing, so a listed work queues no task of its own
+	created := time.Date(2026, 8, 27, 9, 12, 12, 0, time.UTC)
+	withCopy := func(illustID string, untracked, missing bool) imageset.ImageSetMongo {
+		src := imageset.SourceInfo{Name: pixivServiceName, SourceID: illustID, Title: "Art", Date: created, Untracked: untracked, SourceMissing: missing}
+		return imageset.ImageSetMongo{ID: bson.NewObjectID(), KscopeUserId: user, Title: "Art", Sources: []imageset.SourceInfo{src}}
+	}
+
+	privateWork, unlisted3, unlisted6 := withCopy("2", false, false), withCopy("3", false, false), withCopy("6", false, false)
+	privateWork.Sources[0].Tags = []imageset.SourceTag{{Default: pixivPrivatedTag}}
+	for _, set := range []imageset.ImageSetMongo{
+		withCopy("1", false, false), privateWork, unlisted3,
+		withCopy("4", true, false), withCopy("5", false, true),
+		unlisted6, withCopy("6", true, false),
+	} {
+		if _, err := imageset.Collection.InsertOne(context.Background(), set); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	storedCopy := func(setID bson.ObjectID) imageset.SourceInfo {
+
+		var set imageset.ImageSetMongo
+		if err := imageset.Collection.FindOne(context.Background(), bson.M{"_id": setID}).Decode(&set); err != nil {
+			t.Fatal(err)
+		}
+		return set.Sources[0]
+	}
+
+	listed := func(id uint64) pixivmodel.Illust {
+		return pixivmodel.Illust{ID: id, Visible: true, Title: "Art", CreateDate: created, PageCount: 1}
+	}
+
+	var page []pixivmodel.Illust
+	var listErr error
+	listPixivBookmarks = func(*PixivSession, uint64, pixiv.UserBookmarksIllustOptions) ([]pixivmodel.Illust, int, error) {
+		return page, 0, listErr
+	}
+
+	var queued []Task
+	var queueErr error
+	attempts := 0
+	enqueuePixivWorkTask = func(_ string, task Task) error {
+
+		attempts++
+		if queueErr != nil {
+			return queueErr
+		}
+		queued = append(queued, task)
+		return nil
+	}
+
+	var asked []uint64
+	found := func(id uint64) (*pixivmodel.Illust, error) { return &pixivmodel.Illust{ID: id, Visible: true}, nil }
+	answer := found
+	fetchPixivIllust = func(_ *PixivSession, id uint64) (*pixivmodel.Illust, error) {
+		asked = append(asked, id)
+		return answer(id)
+	}
+
+	//DefaultScheduler has no Pixiv here, so done is called directly with ErrSyncStopped joined
+	var doneErr error
+	doneCalled := false
+	newSync := func() *pixivBookmarkSync {
+		queued, asked, attempts, doneErr, doneCalled = nil, nil, 0, nil, false
+		return &pixivBookmarkSync{userId: user, pixivUID: 1, done: func(err error) { doneErr, doneCalled = err, true }, listed: make(map[string]bool)}
+	}
+	ctx := context.Background()
+
+	//a) and b): one sync, its public listing then its private one
+	bookmarkSync := newSync()
+	page = []pixivmodel.Illust{listed(1)}
+	processBookmarkPage(ctx, bookmarkSync, pixiv.Public, 0)
+	if len(queued) != 0 {
+		t.Fatalf("a) the public listing's last page queued %d tasks, want none", len(queued))
+	}
+
+	page, doneCalled = []pixivmodel.Illust{listed(2)}, false
+	processBookmarkPage(ctx, bookmarkSync, pixiv.Private, 0)
+	if len(queued) != 1 || doneCalled {
+		t.Fatalf("b) %d tasks queued, done called %t; want only the sweep's first task, which ends the sync", len(queued), doneCalled)
+	}
+
+	if items, _ := queued[0](ctx); len(items) != 0 || !slices.Equal(asked, []uint64{1}) || len(queued) != 3 {
+		t.Fatalf("b) the sweep's first task: items %+v, asked %v, %d tasks queued; want the known work 1 looked up and two lookups queued", items, asked, len(queued))
+	}
+
+	if !doneCalled || errors.Is(doneErr, notification.ErrLibraryAccess) || errors.Is(doneErr, notification.ErrServiceLookup) {
+		t.Errorf("b) done called %t with %v, want it called with no sweep failure", doneCalled, doneErr)
+	}
+
+	answer = func(uint64) (*pixivmodel.Illust, error) {
+		return nil, errors.New("API error: 500 Internal Server Error")
+	}
+	for _, task := range queued[1:] {
+
+		if items, _ := task(ctx); len(items) != 1 || items[0].Kind != notification.ItemFailed {
+			t.Errorf("b) lookup: %+v, want one failed item", items)
+		}
+	}
+
+	if !slices.Equal(asked, []uint64{1, 3, 6}) {
+		t.Errorf("b) works looked up %v, want the known work 1, then 3 and 6", asked)
+	}
+
+	for _, setID := range []bson.ObjectID{unlisted3.ID, unlisted6.ID} {
+		if src := storedCopy(setID); src.Untracked || src.SourceMissing {
+			t.Errorf("b) set %s: copy %+v, want it untouched by a failed lookup", setID.Hex(), src)
+		}
+	}
+
+	//c) the private listing fails to load
+	answer = found
+	bookmarkSync, listErr = newSync(), errors.New("listing failed")
+	processBookmarkPage(ctx, bookmarkSync, pixiv.Private, 0)
+	listErr = nil
+	if len(queued) != 0 || !errors.Is(doneErr, notification.ErrServiceRequest) {
+		t.Errorf("c) %d tasks queued, done with %v; want none and the listing's reason", len(queued), doneErr)
+	}
+
+	//d) no visible work listed: an empty listing, then only a placeholder
+	for _, listing := range [][]pixivmodel.Illust{
+		nil,
+		{{ID: 3, CreateDate: created, ImageURLs: &pixivmodel.Images{SquareMedium: "https://s.pximg.net/common/images/limit_unviewable_360.png"}}},
+	} {
+
+		bookmarkSync, page = newSync(), listing
+		processBookmarkPage(ctx, bookmarkSync, pixiv.Private, 0)
+		if len(queued) != 0 || !doneCalled || errors.Is(doneErr, notification.ErrLibraryAccess) {
+			t.Errorf("d) listing %+v: %d tasks queued, done called %t with %v; want no sweep and the sync ended", listing, len(queued), doneCalled, doneErr)
+		}
+	}
+
+	//e) the library can't be read at the last page
+	client, err := mongo.Connect(options.Client().ApplyURI("mongodb://127.0.0.1:1").SetServerSelectionTimeout(100 * time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { client.Disconnect(context.Background()) })
+
+	sets := imageset.Collection
+	bookmarkSync, page = newSync(), []pixivmodel.Illust{listed(2)}
+	imageset.Collection = client.Database("unreachable").Collection("imagesets")
+	processBookmarkPage(ctx, bookmarkSync, pixiv.Private, 0)
+	imageset.Collection = sets
+	if len(queued) != 0 || !errors.Is(doneErr, notification.ErrLibraryAccess) {
+		t.Errorf("e) %d tasks queued, done with %v; want none and the library reason", len(queued), doneErr)
+	}
+
+	//f) a failed queue, for the sweep's first task and then for a lookup
+	notInRotation := errors.New("not in the rotation")
+	bookmarkSync, queueErr = newSync(), notInRotation
+	processBookmarkPage(ctx, bookmarkSync, pixiv.Private, 0)
+	queueErr = nil
+	if attempts != 1 || len(queued) != 0 || !errors.Is(doneErr, notInRotation) {
+		t.Errorf("f) first task: %d attempts, %d queued, done with %v; want one failed attempt passed to done", attempts, len(queued), doneErr)
+	}
+
+	bookmarkSync = newSync()
+	processBookmarkPage(ctx, bookmarkSync, pixiv.Private, 0)
+	if len(queued) != 1 {
+		t.Fatalf("f) %d tasks queued, want the sweep's first task", len(queued))
+	}
+
+	queueErr, attempts = notInRotation, 0
+	queued[0](ctx)
+	queueErr = nil
+	if attempts != 1 || !errors.Is(doneErr, notInRotation) {
+		t.Errorf("f) lookups: %d attempts, done with %v; want queueing stopped at the first failure, passed to done", attempts, doneErr)
+	}
+
+	//g) the sync was stopped during the last page
+	stopped, cancel := context.WithCancel(context.Background())
+	cancel()
+	bookmarkSync = newSync()
+	processBookmarkPage(stopped, bookmarkSync, pixiv.Private, 0)
+	if len(queued) != 0 || !doneCalled || errors.Is(doneErr, notification.ErrLibraryAccess) {
+		t.Errorf("g) %d tasks queued, done called %t with %v; want none and the sync ended as stopped", len(queued), doneCalled, doneErr)
+	}
+
+	//h) the known work isn't returned
+	for _, known := range []struct {
+		name   string
+		answer func(uint64) (*pixivmodel.Illust, error)
+	}{
+		{"a 404", func(uint64) (*pixivmodel.Illust, error) { return nil, errors.New("API error: 404 Not Found") }},
+		{"a 500", func(uint64) (*pixivmodel.Illust, error) {
+			return nil, errors.New("API error: 500 Internal Server Error")
+		}},
+		{"another work", func(uint64) (*pixivmodel.Illust, error) { return &pixivmodel.Illust{ID: 99, Visible: true}, nil }},
+	} {
+
+		bookmarkSync, answer = newSync(), found
+		processBookmarkPage(ctx, bookmarkSync, pixiv.Private, 0)
+		if len(queued) != 1 {
+			t.Fatalf("h) %s: %d tasks queued, want the sweep's first task", known.name, len(queued))
+		}
+
+		answer = known.answer
+		queued[0](ctx)
+		if len(queued) != 1 || !errors.Is(doneErr, notification.ErrServiceLookup) {
+			t.Errorf("h) %s: %d tasks queued, done with %v; want no lookup queued and the lookup reason", known.name, len(queued), doneErr)
+		}
+	}
+
+	//i) every stored work was listed, so nothing is looked up
+	bookmarkSync, answer = newSync(), found
+	page = []pixivmodel.Illust{listed(1), listed(2), listed(3), listed(6)}
+	processBookmarkPage(ctx, bookmarkSync, pixiv.Private, 0)
+	if len(queued) != 0 || len(asked) != 0 || !doneCalled {
+		t.Errorf("i) %d tasks queued, asked %v, done called %t; want no task, no request and the sync ended", len(queued), asked, doneCalled)
+	}
+}
+
+func TestCheckUnlistedPixivWork(t *testing.T) {
+
+	db := testdb.CreateDatabase(t)
+	const user = "pixiv-lookup-user"
+	oldCollection, oldTagger, oldFetch := imageset.Collection, imageset.Tagger, fetchPixivIllust
+	imageset.Collection, imageset.Tagger = db.Collection("imagesets"), fakeTagger{}
+	pixivSessions.Store(user, &PixivSession{})
+	t.Cleanup(func() {
+		imageset.Collection, imageset.Tagger, fetchPixivIllust = oldCollection, oldTagger, oldFetch
+		pixivSessions.Delete(user)
+	})
+
+	withCopy := func(illustID string, state imageset.ImageChangeState) imageset.ImageSetMongo {
+		src := imageset.SourceInfo{Name: pixivServiceName, SourceID: illustID, Title: "Art", ImageChangeState: state}
+		return imageset.ImageSetMongo{ID: bson.NewObjectID(), KscopeUserId: user, Title: "Art", Sources: []imageset.SourceInfo{src}}
+	}
+
+	visible, visiblePending := withCopy("1", imageset.ImageChangeNone), withCopy("1", imageset.ImageChangePending)
+	gone, removed, hidden := withCopy("2", imageset.ImageChangePending), withCopy("3", imageset.ImageChangeNone), withCopy("4", imageset.ImageChangeNone)
+	failing, mismatched := withCopy("5", imageset.ImageChangeNone), withCopy("6", imageset.ImageChangeNone)
+	for _, set := range []imageset.ImageSetMongo{visible, visiblePending, gone, removed, hidden, failing, mismatched} {
+		if _, err := imageset.Collection.InsertOne(context.Background(), set); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	storedCopy := func(setID bson.ObjectID) imageset.SourceInfo {
+
+		var set imageset.ImageSetMongo
+		if err := imageset.Collection.FindOne(context.Background(), bson.M{"_id": setID}).Decode(&set); err != nil {
+			t.Fatal(err)
+		}
+		return set.Sources[0]
+	}
+
+	placeholder := func(id uint64, image string) *pixivmodel.Illust {
+		return &pixivmodel.Illust{ID: id, ImageURLs: &pixivmodel.Images{SquareMedium: "https://s.pximg.net/common/images/" + image}}
+	}
+	notFound := errors.New("API error: 404 Not Found")
+
+	//works 7 and 8 are held by no set
+	answers := map[uint64]struct {
+		illust *pixivmodel.Illust
+		err    error
+	}{
+		1: {illust: &pixivmodel.Illust{ID: 1, Visible: true}},
+		2: {err: notFound},
+		3: {illust: placeholder(3, "limit_unknown_360.png")},
+		4: {illust: placeholder(4, "limit_unviewable_360.png")},
+		5: {err: errors.New("API error: 500 Internal Server Error")},
+		6: {illust: &pixivmodel.Illust{ID: 60, Visible: true}},
+		7: {illust: &pixivmodel.Illust{ID: 7, Visible: true}},
+		8: {err: notFound},
+	}
+
+	var asked []uint64
+	fetchPixivIllust = func(_ *PixivSession, id uint64) (*pixivmodel.Illust, error) {
+		asked = append(asked, id)
+		return answers[id].illust, answers[id].err
+	}
+
+	ctx := context.Background()
+	stopped, cancel := context.WithCancel(ctx)
+	cancel()
+
+	const untrackedReason = "no longer in your bookmarks"
+	lookupFailed := notification.ErrServiceLookup.Error()
+	tests := []struct {
+		name     string
+		ctx      context.Context
+		sourceID string
+		want     []notification.ItemResult
+	}{
+		{"stopped", stopped, "1", []notification.ItemResult{{Kind: notification.ItemFailed, Ref: "1", Reason: notification.ErrSyncStopped.Error()}}},
+		{"an ID that doesn't parse", ctx, "abc", []notification.ItemResult{{Kind: notification.ItemFailed, Ref: "abc", Reason: "server error"}}},
+		{"ID 0", ctx, "0", []notification.ItemResult{{Kind: notification.ItemFailed, Ref: "0", Reason: "server error"}}},
+		{"visible", ctx, "1", []notification.ItemResult{
+			{Kind: notification.ItemUpdated, Ref: "1", SetID: visible.ID, Reason: untrackedReason},
+			{Kind: notification.ItemUpdated, Ref: "1", SetID: visiblePending.ID, Reason: untrackedReason},
+		}},
+		{"a 404", ctx, "2", []notification.ItemResult{{Kind: notification.ItemMissing, Ref: "2", SetID: gone.ID}}},
+		{"the removed-work placeholder", ctx, "3", []notification.ItemResult{{Kind: notification.ItemMissing, Ref: "3", SetID: removed.ID}}},
+		{"an R-18 placeholder", ctx, "4", []notification.ItemResult{{Kind: notification.ItemUpdated, Ref: "4", SetID: hidden.ID, Reason: untrackedReason}}},
+		{"a 500", ctx, "5", []notification.ItemResult{{Kind: notification.ItemFailed, Ref: "5", Reason: lookupFailed}}},
+		{"another work returned", ctx, "6", []notification.ItemResult{{Kind: notification.ItemFailed, Ref: "6", Reason: lookupFailed}}},
+		{"visible, held by no set", ctx, "7", []notification.ItemResult{{Kind: notification.ItemSkipped, Ref: "7", Reason: imageset.ErrSetChangedDuringSync.Error()}}},
+		{"a 404, held by no set", ctx, "8", []notification.ItemResult{{Kind: notification.ItemSkipped, Ref: "8", Reason: "removed at source"}}},
+	}
+	for _, tc := range tests {
+		if got := checkUnlistedPixivWork(tc.ctx, user, tc.sourceID); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: %+v, want %+v", tc.name, got, tc.want)
+		}
+	}
+
+	if !slices.Equal(asked, []uint64{1, 2, 3, 4, 5, 6, 7, 8}) {
+		t.Errorf("works looked up %v, want 1 to 8 once each: a stopped lookup or a bad ID makes no request", asked)
+	}
+
+	for _, tc := range []struct {
+		name               string
+		setID              bson.ObjectID
+		untracked, missing bool
+		state              imageset.ImageChangeState
+	}{
+		{"visible", visible.ID, true, false, imageset.ImageChangeNone},
+		{"visible, pending", visiblePending.ID, true, false, imageset.ImageChangePending},
+		{"a 404, pending", gone.ID, true, true, imageset.ImageChangeNone},
+		{"the removed-work placeholder", removed.ID, true, true, imageset.ImageChangeNone},
+		{"an R-18 placeholder", hidden.ID, true, false, imageset.ImageChangeNone},
+		{"a 500", failing.ID, false, false, imageset.ImageChangeNone},
+		{"another work returned", mismatched.ID, false, false, imageset.ImageChangeNone},
+	} {
+		if src := storedCopy(tc.setID); src.Untracked != tc.untracked || src.SourceMissing != tc.missing || src.ImageChangeState != tc.state {
+			t.Errorf("%s: copy %+v, want untracked %t, missing %t, state %q", tc.name, src, tc.untracked, tc.missing, tc.state)
+		}
+	}
 }

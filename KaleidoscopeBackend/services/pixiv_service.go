@@ -145,6 +145,23 @@ func (p *PixivProvider) Sync(userId string, done func(error)) error {
 
 // ---- Bookmark sync ----
 
+// pixivBookmarkSync is one bookmark sync's state, handed from page task to page
+// task. note: it has no lock, since each page is queued at the very end of the
+// previous one; never touch it after queueing the next task.
+type pixivBookmarkSync struct {
+	userId    string
+	pixivUID  uint64
+	done      func(error)
+	listed    map[string]bool //source ID of every work the listing returned, placeholders included
+	knownWork uint64          //first visible work the listing returned, 0 until one is seen
+}
+
+// listPixivBookmarks reads one page of the user's bookmarks; a variable so tests
+// can serve pages.
+var listPixivBookmarks = func(sess *PixivSession, pixivUID uint64, opts pixiv.UserBookmarksIllustOptions) ([]pixivmodel.Illust, int, error) {
+	return sess.App.UserBookmarksIllust(pixivUID, opts)
+}
+
 // SyncPixivBookmarks starts a bookmark sync by enqueuing the first page task
 // into the scheduler. Subsequent pages are chained automatically, one task per
 // scheduler turn, queued behind the previous page's new-item save tasks.
@@ -181,7 +198,8 @@ func SyncPixivBookmarks(userId string, done func(error)) (err error) {
 		return fmt.Errorf("%w: invalid pixiv UID %q: %w", notification.ErrServiceSettings, creds.UserName, err)
 	}
 
-	if err := enqueueBookmarkPage(userId, pixivUID, pixiv.Public, 0, done); err != nil {
+	bookmarkSync := &pixivBookmarkSync{userId: userId, pixivUID: pixivUID, done: done, listed: make(map[string]bool)}
+	if err := enqueueBookmarkPage(bookmarkSync, pixiv.Public, 0); err != nil {
 		return fmt.Errorf("%w: %w", notification.ErrSyncStopped, err)
 	}
 	return nil
@@ -189,17 +207,19 @@ func SyncPixivBookmarks(userId string, done func(error)) (err error) {
 
 // enqueueBookmarkPage adds a single bookmark-page task to the scheduler.
 // maxBookmarkID == 0  is  first page
-func enqueueBookmarkPage(userId string, pixivUID uint64, restrict pixiv.Restrict, maxBookmarkID int, done func(error)) error {
-	return DefaultScheduler.Enqueue(pixivServiceName, userId, func(ctx context.Context) ([]notification.ItemResult, error) {
-		return processBookmarkPage(ctx, userId, pixivUID, restrict, maxBookmarkID, done), nil
+func enqueueBookmarkPage(bookmarkSync *pixivBookmarkSync, restrict pixiv.Restrict, maxBookmarkID int) error {
+	return DefaultScheduler.Enqueue(pixivServiceName, bookmarkSync.userId, func(ctx context.Context) ([]notification.ItemResult, error) {
+		return processBookmarkPage(ctx, bookmarkSync, restrict, maxBookmarkID), nil
 	})
 }
 
 // processBookmarkPage fetches one page of bookmarks, processes its items, then
-// enqueues the next page task. Public pages are followed by private pages.
+// enqueues the next page task. Public pages are followed by private pages, and
+// the last private page starts the sweep (startPixivSweep).
 // Returns the page's item results; new items report from their own save task.
 // A failure is handed to done rather than returned, so it's logged only once.
-func processBookmarkPage(ctx context.Context, userId string, pixivUID uint64, restrict pixiv.Restrict, maxBookmarkID int, done func(error)) []notification.ItemResult {
+func processBookmarkPage(ctx context.Context, bookmarkSync *pixivBookmarkSync, restrict pixiv.Restrict, maxBookmarkID int) []notification.ItemResult {
+	userId, done := bookmarkSync.userId, bookmarkSync.done
 	sess, err := GetPixivSession(userId)
 	if err != nil {
 		finishPixivSync(userId, done, fmt.Errorf("pixiv session: %w", err))
@@ -211,10 +231,18 @@ func processBookmarkPage(ctx context.Context, userId string, pixivUID uint64, re
 		opts.MaxBookmarkID = &maxBookmarkID
 	}
 
-	illusts, next, err := sess.App.UserBookmarksIllust(pixivUID, opts)
+	illusts, next, err := listPixivBookmarks(sess, bookmarkSync.pixivUID, opts)
 	if err != nil {
 		finishPixivSync(userId, done, fmt.Errorf("%w: UserBookmarksIllust (restrict=%s after=%d): %w", notification.ErrServiceRequest, restrict, maxBookmarkID, err))
 		return nil
+	}
+
+	for _, il := range illusts {
+
+		bookmarkSync.listed[strconv.FormatUint(il.ID, 10)] = true
+		if il.Visible && bookmarkSync.knownWork == 0 {
+			bookmarkSync.knownWork = il.ID
+		}
 	}
 
 	var results []notification.ItemResult
@@ -225,13 +253,13 @@ func processBookmarkPage(ctx context.Context, userId string, pixivUID uint64, re
 	// Chain to the next page, or move from public to private, or finish.
 	var nextErr error
 	if next != 0 {
-		nextErr = enqueueBookmarkPage(userId, pixivUID, restrict, next, done)
+		nextErr = enqueueBookmarkPage(bookmarkSync, restrict, next)
 	} else if restrict == pixiv.Public {
 		log.Printf("pixiv sync [%s]: public bookmarks done, starting private", userId)
-		nextErr = enqueueBookmarkPage(userId, pixivUID, pixiv.Private, 0, done)
+		nextErr = enqueueBookmarkPage(bookmarkSync, pixiv.Private, 0)
 	} else {
-		log.Printf("pixiv sync [%s]: bookmark pages done, finishing queued saves", userId)
-		finishPixivSync(userId, done, nil)
+		log.Printf("pixiv sync [%s]: bookmark pages done, starting the sweep", userId)
+		startPixivSweep(ctx, bookmarkSync)
 	}
 
 	if nextErr != nil {
@@ -281,7 +309,7 @@ func processBookmarkItems(ctx context.Context, userId string, illusts []pixivmod
 					checked = append(checked, idStr) //still bookmarked
 				}
 			case exists:
-				results = append(results, markPixivSourceMissing(ctx, userId, il.ID)...)
+				results = append(results, markPixivSourceMissing(ctx, userId, il.ID, false)...)
 			default:
 				results = append(results, notification.ItemResult{Kind: notification.ItemSkipped, Ref: idStr, Reason: "removed at source"})
 			}
@@ -341,6 +369,153 @@ func finishPixivSync(userId string, done func(error), err error) {
 		return nil, nil
 	}); queueErr != nil {
 		done(errors.Join(err, fmt.Errorf("%w: %w", notification.ErrSyncStopped, queueErr)))
+	}
+}
+
+// ---- Post-sync sweep ----
+
+// fetchPixivIllust looks up one work; a variable so tests can answer for Pixiv.
+var fetchPixivIllust = func(sess *PixivSession, illustID uint64) (*pixivmodel.Illust, error) {
+	return sess.App.IllustDetail(illustID)
+}
+
+// isPixivNotFound reports whether err is go-pixiv's error for an HTTP 404. note:
+// go-pixiv v0.31.0 has no status error type, only this text, so an upgrade must
+// recheck it (TestIsPixivNotFound runs the library itself).
+func isPixivNotFound(err error) bool {
+	return err != nil && err.Error() == fmt.Sprintf("API error: %d %s", http.StatusNotFound, http.StatusText(http.StatusNotFound))
+}
+
+// checkUnlistedPixivWork is one sweep lookup, for a stored work the sync's
+// listing didn't return. Gone at Pixiv (a 404 or the removed-work placeholder)
+// marks it missing and untracked; still there marks it untracked. Anything less
+// certain is Failed and writes nothing, since a marked source is never looked
+// up again.
+func checkUnlistedPixivWork(ctx context.Context, userId, sourceID string) []notification.ItemResult {
+
+	if err := ctx.Err(); err != nil {
+		return []notification.ItemResult{notification.FailedItem(userId, sourceID, bson.NilObjectID, fmt.Errorf("%w: %w", notification.ErrSyncStopped, err))}
+	}
+
+	//IllustDetail leaves a 0 ID out of the request, so 0 must never be sent
+	illustID, err := strconv.ParseUint(sourceID, 10, 64)
+	if err == nil && illustID == 0 {
+		err = errors.New("work ID 0")
+	}
+
+	if err != nil {
+		return []notification.ItemResult{notification.FailedItem(userId, sourceID, bson.NilObjectID, fmt.Errorf("pixiv work ID %q: %w", sourceID, err))}
+	}
+
+	sess, err := GetPixivSession(userId)
+	if err != nil {
+		return []notification.ItemResult{notification.FailedItem(userId, sourceID, bson.NilObjectID, fmt.Errorf("%w: pixiv session: %w", notification.ErrServiceLookup, err))}
+	}
+
+	il, err := fetchPixivIllust(sess, illustID)
+	if err == nil && (il == nil || il.ID != illustID) {
+		err = errors.New("another work was returned")
+	}
+
+	switch {
+	case isPixivNotFound(err):
+		return markPixivSourceMissing(ctx, userId, illustID, true)
+	case err != nil:
+		return []notification.ItemResult{notification.FailedItem(userId, sourceID, bson.NilObjectID, fmt.Errorf("%w: IllustDetail(%d): %w", notification.ErrServiceLookup, illustID, err))}
+	case illustRemoved(*il):
+		return markPixivSourceMissing(ctx, userId, illustID, true)
+	}
+	return markPixivSourceUntracked(ctx, userId, illustID)
+}
+
+// queueSweepLookups is the sweep's first task. It looks up knownWork, a work the
+// listing just returned, and only when Pixiv returns it queues one
+// checkUnlistedPixivWork per unlisted ID, so a broken lookup can't mark them all
+// lost. Either way it ends the sync, behind any lookups it queued.
+func queueSweepLookups(ctx context.Context, bookmarkSync *pixivBookmarkSync, unlisted []string) []notification.ItemResult {
+
+	userId, done, known := bookmarkSync.userId, bookmarkSync.done, bookmarkSync.knownWork
+	if err := ctx.Err(); err != nil {
+		finishPixivSync(userId, done, fmt.Errorf("%w: %w", notification.ErrSyncStopped, err))
+		return nil
+	}
+
+	sess, err := GetPixivSession(userId)
+	if err != nil {
+		finishPixivSync(userId, done, fmt.Errorf("%w: pixiv session: %w", notification.ErrServiceLookup, err))
+		return nil
+	}
+
+	il, err := fetchPixivIllust(sess, known)
+	if err == nil && (il == nil || il.ID != known) {
+		err = errors.New("another work was returned")
+	}
+
+	if err != nil {
+		finishPixivSync(userId, done, fmt.Errorf("%w: checking known work %d: %w", notification.ErrServiceLookup, known, err))
+		return nil
+	}
+
+	for _, sourceID := range unlisted {
+
+		if err := enqueuePixivWorkTask(userId, func(ctx context.Context) ([]notification.ItemResult, error) {
+			return checkUnlistedPixivWork(ctx, userId, sourceID), nil
+		}); err != nil {
+			finishPixivSync(userId, done, fmt.Errorf("%w: %w", notification.ErrSyncStopped, err))
+			return nil
+		}
+	}
+
+	log.Printf("pixiv sync [%s]: sweep queued %d lookups", userId, len(unlisted))
+	finishPixivSync(userId, done, nil)
+	return nil
+}
+
+// startPixivSweep runs once the whole listing was read without an error. It
+// finds the stored works the listing didn't return and queues queueSweepLookups
+// for them. It ends the sync itself unless it queued that task, which then does.
+func startPixivSweep(ctx context.Context, bookmarkSync *pixivBookmarkSync) {
+
+	userId, done := bookmarkSync.userId, bookmarkSync.done
+	if err := ctx.Err(); err != nil {
+		finishPixivSync(userId, done, fmt.Errorf("%w: %w", notification.ErrSyncStopped, err))
+		return
+	}
+
+	//without a work known to exist, a glitch or the wrong account would look like every work left
+	if bookmarkSync.knownWork == 0 {
+		log.Printf("pixiv sync [%s]: no visible work listed, skipping the sweep", userId)
+		finishPixivSync(userId, done, nil)
+		return
+	}
+
+	synced, err := imageset.FindSyncedSourceIDs(ctx, userId, pixivServiceName)
+	if errors.Is(err, context.Canceled) {
+		finishPixivSync(userId, done, fmt.Errorf("%w: %w", notification.ErrSyncStopped, err))
+		return
+	}
+
+	if err != nil {
+		finishPixivSync(userId, done, fmt.Errorf("%w: finding the works to sweep: %w", notification.ErrLibraryAccess, err))
+		return
+	}
+
+	var unlisted []string
+	for _, sourceID := range synced {
+		if !bookmarkSync.listed[sourceID] {
+			unlisted = append(unlisted, sourceID)
+		}
+	}
+
+	if len(unlisted) == 0 {
+		finishPixivSync(userId, done, nil)
+		return
+	}
+
+	if err := enqueuePixivWorkTask(userId, func(ctx context.Context) ([]notification.ItemResult, error) {
+		return queueSweepLookups(ctx, bookmarkSync, unlisted), nil
+	}); err != nil {
+		finishPixivSync(userId, done, fmt.Errorf("%w: %w", notification.ErrSyncStopped, err))
 	}
 }
 
@@ -420,8 +595,8 @@ func sourceByID(set *imageset.ImageSetMongo, sourceID string) (src imageset.Sour
 
 // ----- Per-illust work ----
 
-// enqueuePixivWorkTask queues a task for one work on Pixiv's scheduler; a
-// variable so tests can capture the tasks.
+// enqueuePixivWorkTask queues a task for one work, or the sweep's first task, on
+// Pixiv's scheduler; a variable so tests can capture the tasks.
 var enqueuePixivWorkTask = func(userId string, task Task) error {
 	return DefaultScheduler.Enqueue(pixivServiceName, userId, task)
 }
@@ -435,19 +610,25 @@ func enqueueNewIllust(userId string, illust pixivmodel.Illust, isPrivate bool) e
 }
 
 // markPixivSourceMissing marks the illust's source missing in every set holding
-// it. Only a set whose copy wasn't missing yet is reported as missing.
-func markPixivSourceMissing(ctx context.Context, userId string, illustID uint64) []notification.ItemResult {
+// it, and untracked when the work is no longer bookmarked. Only a set whose copy
+// wasn't missing yet is reported as missing.
+func markPixivSourceMissing(ctx context.Context, userId string, illustID uint64, untracked bool) []notification.ItemResult {
 	sourceID := strconv.FormatUint(illustID, 10)
-	results, err := imageset.MarkSourceMissing(ctx, userId, pixivServiceName, sourceID, time.Now())
-	switch {
-	case errors.Is(err, imageset.ErrSourceNotStored):
-		return []notification.ItemResult{{Kind: notification.ItemSkipped, Ref: sourceID, Reason: "removed at source"}}
-	case errors.Is(err, imageset.ErrLibraryBusy):
-		return []notification.ItemResult{{Kind: notification.ItemSkipped, Ref: sourceID, Reason: imageset.ErrLibraryBusy.Error()}}
-	case errors.Is(err, context.Canceled):
-		return []notification.ItemResult{notification.FailedItem(userId, sourceID, bson.NilObjectID, fmt.Errorf("%w: %w", notification.ErrSyncStopped, err))}
-	case err != nil:
-		return []notification.ItemResult{notification.FailedItem(userId, sourceID, bson.NilObjectID, fmt.Errorf("%w: marking missing: %w", notification.ErrLibraryAccess, err))}
+	results, err := imageset.MarkSourceMissing(ctx, userId, pixivServiceName, sourceID, untracked, time.Now())
+	if err != nil {
+		return []notification.ItemResult{reportPixivWriterError(userId, sourceID, err, "removed at source", "marking missing")}
+	}
+	return reportPixivSourceWrites(userId, sourceID, results)
+}
+
+// markPixivSourceUntracked flags the illust's source untracked in every set
+// holding it, for a work that still exists but is no longer bookmarked. Only a
+// set whose copy wasn't untracked yet is reported.
+func markPixivSourceUntracked(ctx context.Context, userId string, illustID uint64) []notification.ItemResult {
+	sourceID := strconv.FormatUint(illustID, 10)
+	results, err := imageset.MarkSourceUntracked(ctx, userId, pixivServiceName, sourceID, time.Now())
+	if err != nil {
+		return []notification.ItemResult{reportPixivWriterError(userId, sourceID, err, imageset.ErrSetChangedDuringSync.Error(), "marking untracked")}
 	}
 	return reportPixivSourceWrites(userId, sourceID, results)
 }
@@ -490,6 +671,8 @@ func reportChangedPixivCopy(sourceID string, result imageset.SourceWriteResult) 
 	switch result.Kind {
 	case imageset.SourceMissingMark:
 		item.Kind = notification.ItemMissing
+	case imageset.SourceUntrackedMark:
+		item.Reason = "no longer in your bookmarks"
 	case imageset.SourcePendingFlip:
 		item.Kind, item.Reason = notification.ItemPending, "the images changed at the source"
 	case imageset.SourceReorder:
@@ -513,6 +696,23 @@ func reportHeldPixivCopy(sourceID string, setID bson.ObjectID, state imageset.Im
 		reason = "image updates were declined"
 	}
 	return notification.ItemResult{Kind: notification.ItemSkipped, Ref: sourceID, SetID: setID, Reason: reason}
+}
+
+// reportPixivWriterError is the item for a by-source writer's non-nil call
+// error: a source no set holds any more is Skipped with notStoredReason, a busy
+// library Skipped, a stopped sync Failed, and any other error Failed, its log
+// naming write.
+func reportPixivWriterError(userId, sourceID string, err error, notStoredReason, write string) notification.ItemResult {
+
+	switch {
+	case errors.Is(err, imageset.ErrSourceNotStored):
+		return notification.ItemResult{Kind: notification.ItemSkipped, Ref: sourceID, Reason: notStoredReason}
+	case errors.Is(err, imageset.ErrLibraryBusy):
+		return notification.ItemResult{Kind: notification.ItemSkipped, Ref: sourceID, Reason: imageset.ErrLibraryBusy.Error()}
+	case errors.Is(err, context.Canceled):
+		return notification.FailedItem(userId, sourceID, bson.NilObjectID, fmt.Errorf("%w: %w", notification.ErrSyncStopped, err))
+	}
+	return notification.FailedItem(userId, sourceID, bson.NilObjectID, fmt.Errorf("%w: %s: %w", notification.ErrLibraryAccess, write, err))
 }
 
 // tagsChanged reports whether want has a tag missing from have, compared by
@@ -804,15 +1004,8 @@ func applyPixivSourceUpdate(ctx context.Context, userId string, newSrc imageset.
 	sourceID := newSrc.SourceID
 
 	results, err := imageset.ApplySourceUpdate(ctx, userId, newSrc, pages, time.Now())
-	switch {
-	case errors.Is(err, imageset.ErrSourceNotStored):
-		return []notification.ItemResult{{Kind: notification.ItemSkipped, Ref: sourceID, Reason: imageset.ErrSetChangedDuringSync.Error()}}
-	case errors.Is(err, imageset.ErrLibraryBusy):
-		return []notification.ItemResult{{Kind: notification.ItemSkipped, Ref: sourceID, Reason: imageset.ErrLibraryBusy.Error()}}
-	case errors.Is(err, context.Canceled):
-		return []notification.ItemResult{notification.FailedItem(userId, sourceID, bson.NilObjectID, fmt.Errorf("%w: %w", notification.ErrSyncStopped, err))}
-	case err != nil:
-		return []notification.ItemResult{notification.FailedItem(userId, sourceID, bson.NilObjectID, fmt.Errorf("%w: applying metadata update: %w", notification.ErrLibraryAccess, err))}
+	if err != nil {
+		return []notification.ItemResult{reportPixivWriterError(userId, sourceID, err, imageset.ErrSetChangedDuringSync.Error(), "applying metadata update")}
 	}
 
 	items := reportPixivSourceWrites(userId, sourceID, results)

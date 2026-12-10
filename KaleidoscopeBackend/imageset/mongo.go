@@ -727,6 +727,43 @@ func groupSetsBySourceID(docs []ImageSetMongo, name string, sourceIDs []string) 
 	return grouped
 }
 
+// FindSyncedSourceIDs returns, once each and in ascending order, the source IDs
+// of userID's sources named name that some set holds as neither untracked nor
+// missing.
+func FindSyncedSourceIDs(ctx context.Context, userID, name string) ([]string, error) {
+
+	//$ne: true also matches copies stored without the field
+	pipeline := mongo.Pipeline{
+		{{Key: "$match", Value: bson.M{
+			"kscope_userid": userID,
+			"sources":       bson.M{"$elemMatch": bson.M{"name": name, "untracked": bson.M{"$ne": true}, "source_missing": bson.M{"$ne": true}}},
+		}}},
+		{{Key: "$unwind", Value: "$sources"}},
+		{{Key: "$match", Value: bson.M{"sources.name": name, "sources.untracked": bson.M{"$ne": true}, "sources.source_missing": bson.M{"$ne": true}}}},
+		{{Key: "$group", Value: bson.M{"_id": "$sources.source_id"}}},
+		{{Key: "$sort", Value: bson.M{"_id": 1}}},
+	}
+
+	cursor, err := Collection.Aggregate(ctx, pipeline)
+	if err != nil {
+		return nil, fmt.Errorf("finding synced %s sources: %w", name, err)
+	}
+
+	var found []struct {
+		ID string `bson:"_id"`
+	}
+
+	if err := cursor.All(ctx, &found); err != nil {
+		return nil, fmt.Errorf("reading synced %s sources: %w", name, err)
+	}
+
+	ids := make([]string, len(found))
+	for i, doc := range found {
+		ids[i] = doc.ID
+	}
+	return ids, nil
+}
+
 // loadOwnedSets returns userID's sets among ids, in the order of ids. Sets that
 // are missing or not the user's are left out.
 func loadOwnedSets(userID string, ids []bson.ObjectID) ([]ImageSetMongo, error) {

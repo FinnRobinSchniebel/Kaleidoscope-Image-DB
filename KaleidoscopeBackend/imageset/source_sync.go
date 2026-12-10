@@ -35,6 +35,7 @@ const (
 	SourceInsert         SourceWriteKind = "insert"
 	SourcePendingFlip    SourceWriteKind = "pending flip"
 	SourceMissingMark    SourceWriteKind = "missing mark"
+	SourceUntrackedMark  SourceWriteKind = "untracked mark"
 	SourceImageCheck     SourceWriteKind = "image check" //a check that couldn't decide, so nothing was written
 	SourceReread         SourceWriteKind = "re-read"     //a failed re-read of the set before its write
 )
@@ -404,37 +405,68 @@ func makePendingUpdateKey(set *ImageSetMongo, index int) notification.PendingUpd
 // writeEachSetHoldingSource), that the source could no longer be fetched. Any
 // prior image-change state is reset to none along with it: there's no source
 // left to update the images from, so an unresolved change can no longer be
-// completed. A result's Changed reports whether this call flipped that set's
-// SourceMissing.
-func MarkSourceMissing(ctx context.Context, userID, name, sourceID string, checkedAt time.Time) ([]SourceWriteResult, error) {
+// completed. untracked is written as each copy's Untracked: false for a work the
+// service still lists, true for one it no longer does. A result's Changed
+// reports whether this call flipped that set's SourceMissing.
+func MarkSourceMissing(ctx context.Context, userID, name, sourceID string, untracked bool, checkedAt time.Time) ([]SourceWriteResult, error) {
 	return writeEachSetHoldingSource(ctx, userID, name, sourceID, func(set *ImageSetMongo, index int) SourceWriteResult {
-		return markSourceMissingInSet(set, index, checkedAt)
+		return markSourceMissingInSet(set, index, untracked, checkedAt)
 	})
 }
 
 // markSourceMissingInSet is MarkSourceMissing for the copy at
 // set.Sources[index]. The caller holds the user's set lock.
-func markSourceMissingInSet(set *ImageSetMongo, index int, checkedAt time.Time) SourceWriteResult {
+func markSourceMissingInSet(set *ImageSetMongo, index int, untracked bool, checkedAt time.Time) SourceWriteResult {
 
 	before := set.Sources[index]
 	stateRead := before.ImageChangeState
 	set.Sources[index].SourceMissing = true
 	set.Sources[index].ImageChangeState = ImageChangeNone
 	set.Sources[index].LastChecked = checkedAt
-	set.Sources[index].Untracked = false
+	set.Sources[index].Untracked = untracked
 
 	p := fmt.Sprintf("sources.%d.", index)
 	fields := bson.M{
 		p + "source_missing":     true,
 		p + "image_change_state": ImageChangeNone,
 		p + "last_checked":       checkedAt,
-		p + "untracked":          false,
+		p + "untracked":          untracked,
 	}
 
 	if err := updateSourceFieldsAndSystemTags(set, index, before, stateRead, fields); err != nil {
 		return SourceWriteResult{SetID: set.ID, Kind: SourceMissingMark, Err: err}
 	}
 	return SourceWriteResult{SetID: set.ID, Kind: SourceMissingMark, Changed: !before.SourceMissing}
+}
+
+// MarkSourceUntracked flags the source untracked in every set holding it
+// (through writeEachSetHoldingSource), for a work that still exists but that
+// its service no longer syncs. The image-change state is left alone. A result's
+// Changed reports whether this call flipped that set's Untracked.
+func MarkSourceUntracked(ctx context.Context, userID, name, sourceID string, checkedAt time.Time) ([]SourceWriteResult, error) {
+	return writeEachSetHoldingSource(ctx, userID, name, sourceID, func(set *ImageSetMongo, index int) SourceWriteResult {
+		return markSourceUntrackedInSet(set, index, checkedAt)
+	})
+}
+
+// markSourceUntrackedInSet is MarkSourceUntracked for the copy at
+// set.Sources[index]. The caller holds the user's set lock.
+func markSourceUntrackedInSet(set *ImageSetMongo, index int, checkedAt time.Time) SourceWriteResult {
+
+	before := set.Sources[index]
+	set.Sources[index].Untracked = true
+	set.Sources[index].LastChecked = checkedAt
+
+	p := fmt.Sprintf("sources.%d.", index)
+	fields := bson.M{
+		p + "untracked":    true,
+		p + "last_checked": checkedAt,
+	}
+
+	if err := updateSourceFieldsAndSystemTags(set, index, before, before.ImageChangeState, fields); err != nil {
+		return SourceWriteResult{SetID: set.ID, Kind: SourceUntrackedMark, Err: err}
+	}
+	return SourceWriteResult{SetID: set.ID, Kind: SourceUntrackedMark, Changed: !before.Untracked}
 }
 
 // ResetPendingImageChanges is for a disconnected service: it sets every pending
