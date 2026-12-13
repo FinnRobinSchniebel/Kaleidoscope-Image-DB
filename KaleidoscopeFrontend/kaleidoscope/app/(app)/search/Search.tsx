@@ -10,21 +10,15 @@ import { usePathname } from "next/navigation";
 import Cookies from 'js-cookie';
 import { SearchFilter, SearchRequest, SetData } from "@/components/api/search-api";
 import LoadSearchResults from "./LoadSearchResults";
-import { ProtectedProvider } from "@/components/api/jwt_apis/ProtectedProvider";
 import AlertPopup from "@/components/KscopeSharedUI/ImageSet/AlertPopup";
 import { ImageSetsProvider } from "@/components/KscopeSharedUI/ImageSet/ImageSetProvider";
 import { parseSearchQuery } from "./parseSearchQuery";
 
 
-interface Props {
-  token: string
-}
-
-
 export type ProtectedContext = protectedAPI
 
 
-export default function Search(props: Props) {
+export default function Search() {
 
   var params = useSearchParams()
   const router = useRouter()
@@ -79,12 +73,10 @@ export default function Search(props: Props) {
 
 
   return (
-    <ProtectedProvider token={props.token}>
-      <ImageSetsProvider filter={searchFilter}>
-        <SearchBar setSearchquery={setSearch} />
-        <LoadSearchResults />
-      </ImageSetsProvider>
-    </ProtectedProvider>
+    <ImageSetsProvider filter={searchFilter}>
+      <SearchBar setSearchquery={setSearch} />
+      <LoadSearchResults />
+    </ImageSetsProvider>
   )
 
 }
