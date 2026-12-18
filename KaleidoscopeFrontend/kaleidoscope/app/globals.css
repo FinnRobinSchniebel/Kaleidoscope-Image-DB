@@ -48,6 +48,8 @@
 }
 
 :root {
+  /* the Nav's height: 72px of content + 1px border, kept within 5%-12% of the viewport */
+  --nav-h: max(5vh, min(73px, 12vh));
   --radius: 0.625rem;
   --background: oklch(1 0 0);
   --foreground: oklch(100% 0.00011 271.152 / 0.308);
@@ -85,6 +87,8 @@
 }
 
 .dark {
+  /* the Nav's height: 72px of content + 1px border, kept within 5%-12% of the viewport */
+  --nav-h: max(5vh, min(73px, 12vh));
   --background: oklch(0.145 0 0);
   --foreground: oklch(0.985 0 0);
   --card: oklch(0.205 0 0);

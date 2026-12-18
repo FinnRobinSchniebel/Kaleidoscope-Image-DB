@@ -8,6 +8,18 @@ export interface NotificationCounts {
     action_needed: number
 }
 
+export function unreadTotal(counts: NotificationCounts | null): number {
+
+    if (!counts) return 0
+
+    return Object.values(counts.unread).reduce((sum, n) => sum + n, 0)
+}
+
+export function needsAction(counts: NotificationCounts | null): boolean {
+
+    return (counts?.action_needed ?? 0) > 0
+}
+
 export default async function getNotificationCounts_api(protectedApi: protectedAPI): Promise<NotificationCounts | null> {
 
     const newRequest: GORequest = {
