@@ -1,73 +1,27 @@
-import { useEffect, useState } from "react"
-import { protectedAPI } from "@/components/api/jwt_apis/protected-api-client"
-import getNotificationCounts_api, { NotificationCounts } from "@/components/api/getNotificationCounts-api"
+import { useCallback, useState } from "react"
+import { useProtected } from "@/components/api/jwt_apis/ProtectedProvider"
+import getNotificationCounts_api, { NotificationCounts } from "@/components/api/notifications/getNotificationCounts-api"
+import usePolling from "../usePolling"
 
-const pollInterval = 5 * 60 * 1000
-const minRefetchGap = 30 * 1000
+const defaultInterval = 5 * 60 * 1000
 
-// Polls only while the tab is visible, and refetches when the user returns to it.
-// A failed fetch keeps the last counts.
-export default function useNotificationCounts(protectedApi: protectedAPI): NotificationCounts | null {
+// counts is null until the first answer. A failed fetch keeps the last counts.
+export default function useNotificationCounts(interval = defaultInterval) {
 
+    const protectedApi = useProtected()
     const [counts, setCounts] = useState<NotificationCounts | null>(null)
 
-    useEffect(() => {
+    const fetchCounts = useCallback(async () => {
 
-        let cancelled = false
-        let latestRequest = 0
-        let lastFetch = 0
-        let timer: ReturnType<typeof setInterval> | undefined
+        const latest = await getNotificationCounts_api(protectedApi)
 
-        const refresh = () => {
+        if (!latest) return
 
-            const request = ++latestRequest
-            lastFetch = Date.now()
-
-            getNotificationCounts_api(protectedApi).then(result => {
-                if (!cancelled && result && request === latestRequest) setCounts(result)
-            })
-        }
-
-        const refreshIfStale = () => {
-
-            if (Date.now() - lastFetch >= minRefetchGap) refresh()
-        }
-
-        const startPolling = () => {
-
-            if (timer === undefined) timer = setInterval(refresh, pollInterval)
-        }
-
-        const stopPolling = () => {
-
-            clearInterval(timer)
-            timer = undefined
-        }
-
-        const onVisibilityChange = () => {
-
-            if (document.visibilityState === "visible") {
-                refreshIfStale()
-                startPolling()
-            } else {
-                stopPolling()
-            }
-        }
-
-        refresh()
-
-        if (document.visibilityState === "visible") startPolling()
-
-        document.addEventListener("visibilitychange", onVisibilityChange)
-        window.addEventListener("focus", refreshIfStale)
-
-        return () => {
-            cancelled = true
-            stopPolling()
-            document.removeEventListener("visibilitychange", onVisibilityChange)
-            window.removeEventListener("focus", refreshIfStale)
-        }
+        // keeping the same object when nothing changed skips the render
+        setCounts(current => JSON.stringify(current) === JSON.stringify(latest) ? current : latest)
     }, [protectedApi])
 
-    return counts
+    const refreshCounts = usePolling(fetchCounts, interval)
+
+    return { counts, refreshCounts }
 }

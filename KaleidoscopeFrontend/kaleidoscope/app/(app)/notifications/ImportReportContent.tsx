@@ -1,5 +1,5 @@
 import { ChevronRight } from "lucide-react"
-import { ImportReport, ImportStats } from "@/components/api/notification-types"
+import { ImportReport, ImportStats } from "@/components/api/notifications/notification-types"
 import ImportStatsTable from "./ImportStatsTable"
 
 function countReportItems(report: ImportReport): ImportStats {

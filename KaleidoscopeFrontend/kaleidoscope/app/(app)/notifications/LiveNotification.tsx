@@ -1,10 +1,9 @@
 'use client'
 
 import { cn } from "@/lib/utils"
-import { ImportStats } from "@/components/api/notification-types"
+import { ImportStats, LiveImport } from "@/components/api/notifications/notification-types"
 import ImportStatsTable from "./ImportStatsTable"
 import NotificationCard from "./NotificationCard"
-import { LiveImport } from "./placeholderNotifications"
 import StatusBell from "./StatusBell"
 import { DOCK_MS, useLiveDock } from "./useLiveDock"
 

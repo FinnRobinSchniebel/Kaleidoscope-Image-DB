@@ -5,7 +5,7 @@ import Link from "next/link"
 import { useSearchParams } from "next/navigation"
 import { ChevronLeft } from "lucide-react"
 import { cn } from "@/lib/utils"
-import { NotificationCounts, NotificationType, needsAction, unreadTotal } from "@/components/api/getNotificationCounts-api"
+import { NotificationCounts, NotificationType, needsAction, unreadTotal } from "@/components/api/notifications/getNotificationCounts-api"
 
 export type NotificationFilter = NotificationType | "all"
 

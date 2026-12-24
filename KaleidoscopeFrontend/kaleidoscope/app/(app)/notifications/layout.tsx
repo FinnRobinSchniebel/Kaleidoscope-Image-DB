@@ -12,7 +12,7 @@ export default async function AppLayout({
 
   return (
 
-    <div className='flex flex-col bg-foreground min-h-dvh w-full xl:w-6/10 relative isolate before:absolute before:inset-0 before:-z-10 before:backdrop-blur-[10px] h-full border-white/20 justify-self-center justify-center text-center text-primary font-bold'>
+    <div className='flex flex-col bg-foreground min-h-dvh w-full xl:w-6/10 relative isolate before:absolute before:inset-0 before:-z-10 before:[overflow-anchor:none] before:backdrop-blur-[10px] h-full border-white/20 justify-self-center justify-center text-center text-primary font-bold'>
       <ProtectedProvider token={token} >
           {children}
       </ProtectedProvider>

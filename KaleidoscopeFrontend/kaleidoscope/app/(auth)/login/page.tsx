@@ -5,11 +5,10 @@ import { Card, CardAction, CardContent, CardDescription, CardFooter, CardHeader,
 import { Input } from "@/components/ui/input";
 
 import { Suspense, useEffect, useState } from "react";
-import { LoginUser, NewSessionToken, TestLogin } from "@/components/api/authapi"
+import { LoginUser, TestLogin } from "@/components/api/authapi"
 import LoginAlert from "./loginalert"
-import { redirect, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 import { useRouter } from "next/navigation";
-import { ReadToken, ServerRedirect } from "@/components/api/get_variables_server";
 import { Label } from "@/components/ui/label";
 import Link from "next/link";
 

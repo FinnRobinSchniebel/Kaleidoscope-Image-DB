@@ -1,5 +1,5 @@
 import { cn } from "@/lib/utils"
-import { ImportStats } from "@/components/api/notification-types"
+import { ImportStats } from "@/components/api/notifications/notification-types"
 
 const statRows: [string, keyof ImportStats][] = [
     ["Added", "added"],

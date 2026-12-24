@@ -3,8 +3,7 @@
 import { ReactNode, Suspense } from "react";
 import NotificationIcon, { NotificationDotKind } from "./notificationsIcon";
 import useNotificationCounts from "./useNotificationCounts";
-import { useProtected } from "@/components/api/jwt_apis/ProtectedProvider";
-import { NotificationCounts, needsAction, unreadTotal } from "@/components/api/getNotificationCounts-api";
+import { NotificationCounts, needsAction, unreadTotal } from "@/components/api/notifications/getNotificationCounts-api";
 
 interface props {
     children?: ReactNode
@@ -24,7 +23,7 @@ function dotForCounts(counts: NotificationCounts | null): NotificationDotKind | 
 
 export default function NotificationSystem({ children, className }: props) {
 
-    const counts = useNotificationCounts(useProtected())
+    const { counts } = useNotificationCounts()
 
     return (
         <div className='grid grid-cols-1 min-h-dvh w-full'>

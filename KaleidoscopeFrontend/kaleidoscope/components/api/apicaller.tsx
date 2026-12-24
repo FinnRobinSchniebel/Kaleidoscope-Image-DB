@@ -62,6 +62,20 @@ class GoApiError extends Error {
   }
 }
 
+let apiBase: Promise<string> | undefined
+
+// Asked once per page load: a pending server action makes the browser tab show
+// its loading icon, so it must not run on every call.
+function resolveApiBase(): Promise<string> {
+
+  apiBase ??= getServerAPI("").catch(error => {
+    apiBase = undefined
+    throw error
+  })
+
+  return apiBase
+}
+
 export async function apiSendRequest(request: GORequest): Promise<{ status: number, errorString?: string, response?: any }> {
 
   const options: RequestInit = {
@@ -82,7 +96,7 @@ export async function apiSendRequest(request: GORequest): Promise<{ status: numb
   try {
     if (verbose) console.log("doing fetch")
 
-    const path = await getServerAPI(request.endpoint)
+    const path = await resolveApiBase() + request.endpoint
     if (verbose) console.log("got path")
 
     const response = await fetch(path, options)

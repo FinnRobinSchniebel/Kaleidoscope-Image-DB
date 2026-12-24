@@ -1,9 +1,8 @@
 import { cn } from "@/lib/utils"
-import { Notification, NotificationStatus, Outcome } from "@/components/api/notification-types"
+import { LiveImport, Notification, NotificationStatus, Outcome } from "@/components/api/notifications/notification-types"
 import ImportReportContent from "./ImportReportContent"
 import LiveImports from "./LiveNotification"
 import NotificationCard, { NotificationCardProps } from "./NotificationCard"
-import { LiveImport } from "./placeholderNotifications"
 import { BellTone } from "./StatusBell"
 
 const outcomeClass: Record<Outcome, string> = {
@@ -74,16 +73,18 @@ function prepareCard(notification: Notification): NotificationCardProps {
 interface NotificationsProps {
     notifications: Notification[] // newest first, as the API sends them
     liveImports: LiveImport[]
+    loaded: boolean // false until the list's first page arrives
+    endRef: (node: Element | null) => void // watches the end of the list, to load more
 }
 
-export default function Notifications({ notifications, liveImports }: NotificationsProps) {
+export default function Notifications({ notifications, liveImports, loaded, endRef }: NotificationsProps) {
 
     return (
         <div className="flex flex-col gap-2 p-3 md:p-5">
             {liveImports.length > 0 && <LiveImports imports={liveImports} />}
-            {notifications.length
-                ? notifications.map(n => <NotificationCard key={n.id} {...prepareCard(n)} />)
-                : <p className="py-10 text-center font-normal text-primary/60">No notifications here.</p>}
+            {notifications.map(n => <NotificationCard key={n.id} {...prepareCard(n)} />)}
+            {loaded && !notifications.length && <p className="py-10 text-center font-normal text-primary/60">No notifications here.</p>}
+            <div ref={endRef} aria-hidden />
         </div>
     )
 }

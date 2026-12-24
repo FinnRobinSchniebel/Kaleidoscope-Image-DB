@@ -38,6 +38,15 @@ export interface ImportStats {
     unchanged: number
 }
 
+export interface LiveImport {
+    id: string
+    kind: "sync" | "zip"
+    origin: string
+    started: string
+    total: number // the backend doesn't send a total yet
+    stats: ImportStats
+}
+
 export interface ImagePair {
     image_id: string
     candidate_image_id: string
@@ -62,6 +71,7 @@ export interface PendingImageUpdate {
 
 interface NotificationBase {
     id: string
+    user_id: string
     type: NotificationType
     created_at: string
     updated_at: string
@@ -88,3 +98,8 @@ export interface PendingImageUpdateNotification extends NotificationBase {
 export type ActionNotification = SuggestedMergeNotification | PendingImageUpdateNotification
 
 export type Notification = ImportReportNotification | ActionNotification
+
+export interface NotificationPage {
+    notifications: Notification[] // can be short or empty while next_cursor is set
+    next_cursor?: string // absent on the last page
+}
