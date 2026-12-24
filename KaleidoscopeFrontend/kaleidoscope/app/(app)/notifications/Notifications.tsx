@@ -76,15 +76,14 @@ interface NotificationsProps {
     liveImports: LiveImport[]
 }
 
-// reads bottom to top: the newest notification sits at the bottom, with live imports after it
 export default function Notifications({ notifications, liveImports }: NotificationsProps) {
 
     return (
-        <div className="mt-auto flex flex-col gap-2 p-3 md:p-5">
-            {notifications.length
-                ? notifications.toReversed().map(n => <NotificationCard key={n.id} {...prepareCard(n)} />)
-                : <p className="py-10 text-center font-normal text-primary/60">No notifications here.</p>}
+        <div className="flex flex-col gap-2 p-3 md:p-5">
             {liveImports.length > 0 && <LiveImports imports={liveImports} />}
+            {notifications.length
+                ? notifications.map(n => <NotificationCard key={n.id} {...prepareCard(n)} />)
+                : <p className="py-10 text-center font-normal text-primary/60">No notifications here.</p>}
         </div>
     )
 }

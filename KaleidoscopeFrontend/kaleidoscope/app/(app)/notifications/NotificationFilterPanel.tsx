@@ -1,6 +1,6 @@
 'use client'
 
-import { Fragment, Suspense } from "react"
+import { Suspense } from "react"
 import Link from "next/link"
 import { useSearchParams } from "next/navigation"
 import { ChevronLeft } from "lucide-react"
@@ -65,11 +65,17 @@ function FilterButton({ label, count, tone, active, onClick }: FilterButtonProps
             aria-pressed={active}
             onClick={onClick}
             className={cn(
-                "flex min-w-0 flex-1 cursor-pointer items-center justify-center px-2 pt-4 pb-3 text-[13px] hover:bg-secondary/20 md:p-3 md:pt-4 md:text-base",
-                active ? "bg-accent font-bold" : "font-normal",
+                "relative flex min-w-0 flex-1 cursor-pointer items-center justify-center px-2 pt-4 pb-3 hover:bg-secondary/20 md:p-3 md:pt-4",
+                "before:absolute before:inset-y-2 before:left-0 before:w-px before:bg-primary/20",
+                active ? "font-bold" : "font-normal",
             )}
         >
-            <span className="relative">
+            {/* font-size, not scale: scaled text is blurry while it moves */}
+            <span className={cn(
+                "relative transition-[font-size] duration-300 ease-out motion-reduce:transition-none",
+                active ? "text-[15px] md:text-lg" : "text-[13px] md:text-base",
+                "leading-5 md:leading-6",
+            )}>
                 {label}
                 <CountBox count={count} tone={tone} />
             </span>
@@ -104,8 +110,6 @@ function BackLink({ href }: { href: string }) {
     )
 }
 
-const divider = <div className="my-2 w-px shrink-0 bg-primary/20" />
-
 interface NotificationGroupsProps {
     active: NotificationFilter
     counts: NotificationCounts | null // null until the counts API answers
@@ -114,24 +118,32 @@ interface NotificationGroupsProps {
 
 export default function NotificationFilterPanel({ active, counts, onSelect }: NotificationGroupsProps) {
 
+    const activeIndex = filters.findIndex(([filter]) => filter === active)
+
     // only the back link waits on the search params, so the filters render immediately
     return (
-        <div className="sticky top-2 z-10 mt-2 flex items-stretch overflow-hidden rounded-md border border-white/25 bg-primary-foreground/20 inset-shadow-[0_1px_0] inset-shadow-highlight/40 shadow-[0_2px_8px] shadow-shade/10 backdrop-blur-xl md:mx-3">
+        <div className="sticky top-2 z-10 mt-2 flex h-(--filter-h) shrink-0 items-stretch overflow-hidden rounded-md border border-white/25 bg-primary-foreground/20 inset-shadow-[0_1px_0] inset-shadow-highlight/40 shadow-[0_2px_8px] shadow-shade/10 backdrop-blur-xl md:mx-3">
             <Suspense fallback={<BackLink href="/" />}>
                 <BackButton />
             </Suspense>
-            {filters.map(([filter, label]) => (
-                <Fragment key={filter}>
-                    {divider}
+            <div className="relative flex min-w-0 flex-1">
+                {/* the buttons share the width equally, so each step is the highlight's own width */}
+                <span
+                    aria-hidden
+                    className="absolute inset-y-0 left-0 bg-accent transition-[translate] duration-300 ease-out motion-reduce:transition-none"
+                    style={{ width: `${100 / filters.length}%`, translate: `${activeIndex * 100}%` }}
+                />
+                {filters.map(([filter, label]) => (
                     <FilterButton
+                        key={filter}
                         label={label}
                         count={countFor(filter, counts)}
                         tone={countTone(filter, counts)}
                         active={filter === active}
                         onClick={() => onSelect(filter)}
                     />
-                </Fragment>
-            ))}
+                ))}
+            </div>
         </div>
     )
 }

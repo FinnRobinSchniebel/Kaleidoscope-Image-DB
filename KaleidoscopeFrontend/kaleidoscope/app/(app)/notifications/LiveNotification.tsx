@@ -54,31 +54,21 @@ function LiveTitle({ count }: { count: number }) {
 }
 
 // The full panel scrolls with the list. The dock is a zero-height anchor sticky
-// on the nav's top edge, holding the compact panel that takes over from it.
+// just below the filter bar, holding the compact panel that takes over from it.
 export default function LiveImports({ imports }: { imports: LiveImport[] }) {
 
     const { mode, panelRef, itemsRef, anchorRef, dockRef, contentRef } = useLiveDock()
 
     return (
         <>
-            <section ref={panelRef} className={cn(
-                "flex flex-col gap-3 rounded-md border border-white/30 bg-primary-foreground/30 p-2 backdrop-blur-md inset-shadow-[0_1px_0] inset-shadow-highlight/60 shadow-[0_4px_14px] shadow-shade/15",
-                mode !== "panel" && "invisible",
-            )}>
-                <LiveTitle count={imports.length} />
-                <div ref={itemsRef} className="flex flex-col gap-3">
-                    {imports.map(live => <LiveImportCard key={live.id} live={live} />)}
-                </div>
-            </section>
-
-            <div ref={anchorRef} className="sticky bottom-(--nav-h) z-20 -mt-3 h-0">
+            <div ref={anchorRef} className="sticky top-[calc(var(--filter-h)+1rem)] z-20 -mb-2 h-0">
                 <button
                     ref={dockRef}
                     data-docked={mode === "docked"}
-                    onClick={() => window.scrollTo({ top: document.documentElement.scrollHeight, behavior: "smooth" })}
+                    onClick={() => window.scrollTo({ top: 0, behavior: "smooth" })}
                     style={{ transitionDuration: `${DOCK_MS}ms` }}
                     className={cn(
-                        "group absolute inset-x-0 bottom-0 block cursor-pointer overflow-hidden rounded-t-3xl border border-b-0 border-white/30 bg-primary-foreground/30 text-left text-sm font-normal backdrop-blur-md inset-shadow-[0_1px_0] inset-shadow-highlight/60 transition-[height,background-color] ease-out data-[docked=true]:bg-primary-foreground/80",
+                        "group absolute inset-x-0 top-0 block cursor-pointer overflow-hidden rounded-md border border-white/30 bg-primary-foreground/30 text-left text-sm font-normal backdrop-blur-md inset-shadow-[0_1px_0] inset-shadow-highlight/60 transition-[height,background-color] ease-out data-[docked=true]:bg-primary-foreground/80",
                         mode === "panel" && "invisible",
                     )}
                 >
@@ -96,6 +86,16 @@ export default function LiveImports({ imports }: { imports: LiveImport[] }) {
                     </span>
                 </button>
             </div>
+
+            <section ref={panelRef} className={cn(
+                "flex flex-col gap-3 rounded-md border border-white/30 bg-primary-foreground/30 p-2 backdrop-blur-md inset-shadow-[0_1px_0] inset-shadow-highlight/60 shadow-[0_4px_14px] shadow-shade/15",
+                mode !== "panel" && "invisible",
+            )}>
+                <LiveTitle count={imports.length} />
+                <div ref={itemsRef} className="flex flex-col gap-3">
+                    {imports.map(live => <LiveImportCard key={live.id} live={live} />)}
+                </div>
+            </section>
         </>
     )
 }

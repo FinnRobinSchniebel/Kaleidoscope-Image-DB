@@ -60,7 +60,10 @@ export default function NotificationCard({ tone, unread, title, sub, state, date
     const header = (
         <span className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-3 md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]">
             <span className="flex min-w-0 items-center gap-2.5">
-                {children && <ChevronDown className="size-5 shrink-0 transition-[rotate] duration-200 group-data-[state=open]:rotate-180" />}
+                {/* without a chevron, an empty space its size keeps the bells lined up */}
+                {children
+                    ? <ChevronDown className="size-5 shrink-0 transition-[rotate] duration-200 group-data-[state=open]:rotate-180" />
+                    : <span className="size-5 shrink-0" />}
                 <StatusBell tone={tone} unread={unread} />
                 <span className="min-w-0 [overflow-wrap:anywhere]">
                     <span className="block font-semibold">{title}</span>

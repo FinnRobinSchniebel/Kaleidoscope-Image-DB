@@ -5,8 +5,8 @@ export type DockMode = "panel" | "docked" | "undocking"
 
 export const DOCK_MS = 300
 
-// Swaps the live panel for a compact dock on the nav once the first live card
-// scrolls below the nav's top edge. Only the dock's height is set here.
+// Swaps the live panel for a compact dock below the filter bar once the last live
+// card scrolls above the dock's top edge. Only the dock's height is set here.
 export function useLiveDock() {
 
     const [mode, setMode] = useState<DockMode>("panel")
@@ -30,16 +30,16 @@ export function useLiveDock() {
         let docked = false
         let handoff: number | undefined
 
-        // the sticky anchor sits on the nav's top edge whenever docking matters
+        // the sticky anchor sits just below the filter bar whenever docking matters
         const update = () => {
 
             const anchorTop = anchor.getBoundingClientRect().top
-            const shouldDock = items.getBoundingClientRect().top > anchorTop
+            const shouldDock = items.getBoundingClientRect().bottom < anchorTop
 
             if (shouldDock === docked) return
 
             docked = shouldDock
-            const strip = `${Math.max(0, anchorTop - panel.getBoundingClientRect().top)}px`
+            const strip = `${Math.max(0, panel.getBoundingClientRect().bottom - anchorTop)}px`
             clearTimeout(handoff)
 
             if (shouldDock) {
@@ -64,12 +64,11 @@ export function useLiveDock() {
 
         observer.observe(content)
 
-        // cards opening or closing move the panel without a scroll event
+        // the panel's bottom edge can move without a scroll event
         const listObserver = new ResizeObserver(update)
 
         listObserver.observe(list)
 
-        // no direct check on mount: the page's own scroll to the bottom fires the first one
         window.addEventListener("scroll", update, { passive: true })
         window.addEventListener("resize", update)
 
