@@ -13,7 +13,7 @@ interface NotificationsProps {
 export default function Notifications({ notifications, liveImports }: NotificationsProps) {
 
     return (
-        <div className="mt-auto flex flex-col gap-3 p-3 md:p-5">
+        <div className="mt-auto flex flex-col gap-2 p-3 md:p-5">
             {notifications.length
                 ? notifications.toReversed().map(n => n.type === "import_report"
                     ? <ImportReportCard key={n.id} notification={n} />

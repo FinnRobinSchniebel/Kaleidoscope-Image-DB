@@ -6,7 +6,7 @@ export function notificationBoxClass(unread: boolean): string {
 
     // unread colours each outer shadow itself: a shadow-color utility would recolour both layers
     return cn(
-        "rounded-2xl p-3 text-left font-normal border-white/25",
+        "rounded-md p-1 text-left font-normal border-white/25",
         unread
             ? "bg-linear-to-b from-secondary/60 to-secondary/25 inset-shadow-[0_1px_0] inset-shadow-sky-300/50 shadow-[0_2px_6px_rgb(0_0_0/0.1),0_-1px_0_var(--color-sky-200)]"
             : "bg-accent inset-shadow-[0_1px_0] inset-shadow-highlight/40 shadow-[0_2px_6px] shadow-shade/10",

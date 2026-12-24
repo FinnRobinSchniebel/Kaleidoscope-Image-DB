@@ -59,7 +59,7 @@ export default function LiveImports({ imports }: { imports: LiveImport[] }) {
     return (
         <>
             <section ref={panelRef} className={cn(
-                "flex flex-col gap-3 rounded-3xl border border-white/30 bg-primary-foreground/30 p-3 backdrop-blur-md inset-shadow-[0_1px_0] inset-shadow-highlight/60 shadow-[0_4px_14px] shadow-shade/15",
+                "flex flex-col gap-3 rounded-md border border-white/30 bg-primary-foreground/30 p-2 backdrop-blur-md inset-shadow-[0_1px_0] inset-shadow-highlight/60 shadow-[0_4px_14px] shadow-shade/15",
                 mode !== "panel" && "invisible",
             )}>
                 <LiveTitle count={imports.length} />

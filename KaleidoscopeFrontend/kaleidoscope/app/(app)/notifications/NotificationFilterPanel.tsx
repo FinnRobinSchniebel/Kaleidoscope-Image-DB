@@ -116,7 +116,7 @@ export default function NotificationFilterPanel({ active, counts, onSelect }: No
 
     // only the back link waits on the search params, so the filters render immediately
     return (
-        <div className="sticky top-2 z-10 mt-2 flex items-stretch overflow-hidden rounded-2xl border border-white/25 bg-primary-foreground/20 inset-shadow-[0_1px_0] inset-shadow-highlight/40 shadow-[0_2px_8px] shadow-shade/10 backdrop-blur-xl md:mx-3">
+        <div className="sticky top-2 z-10 mt-2 flex items-stretch overflow-hidden rounded-md border border-white/25 bg-primary-foreground/20 inset-shadow-[0_1px_0] inset-shadow-highlight/40 shadow-[0_2px_8px] shadow-shade/10 backdrop-blur-xl md:mx-3">
             <Suspense fallback={<BackLink href="/" />}>
                 <BackButton />
             </Suspense>
