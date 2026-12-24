@@ -1,9 +1,11 @@
 'use client'
 
 import { cn } from "@/lib/utils"
-import ImportSummary, { ImportStats } from "./ImportSummary"
-import { NotificationTime, StatusBell } from "./NotificationCard"
+import { ImportStats } from "@/components/api/notification-types"
+import ImportStatsTable from "./ImportStatsTable"
+import NotificationCard from "./NotificationCard"
 import { LiveImport } from "./placeholderNotifications"
+import StatusBell from "./StatusBell"
 import { DOCK_MS, useLiveDock } from "./useLiveDock"
 
 // items whose outcome is settled; pending, failed and missing still need attention
@@ -25,14 +27,15 @@ function liveImportTitle(live: LiveImport): string {
 function LiveImportCard({ live }: { live: LiveImport }) {
 
     return (
-        <ImportSummary
-            live
+        <NotificationCard
+            tone="live"
+            unread={false}
             title={liveImportTitle(live)}
             state={<span className="text-sm font-medium tabular-nums text-emerald-800">{countDoneItems(live.stats)} / {live.total}</span>}
-            time={<NotificationTime date={live.started} live />}
-            stats={live.stats}
-            unread
-        />
+            date={live.started}
+        >
+            <ImportStatsTable stats={live.stats} />
+        </NotificationCard>
     )
 }
 

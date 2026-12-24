@@ -1,44 +1,8 @@
 import { ReactNode } from "react"
+import { ChevronDown } from "lucide-react"
 import { cn } from "@/lib/utils"
-import HatBell from "@/components/KscopeSharedUI/notifications/HatBell"
-
-export function notificationBoxClass(unread: boolean): string {
-
-    // unread colours each outer shadow itself: a shadow-color utility would recolour both layers
-    return cn(
-        "rounded-md p-1 text-left font-normal border-white/25",
-        unread
-            ? "bg-linear-to-b from-secondary/60 to-secondary/25 inset-shadow-[0_1px_0] inset-shadow-sky-300/50 shadow-[0_2px_6px_rgb(0_0_0/0.1),0_-1px_0_var(--color-sky-200)]"
-            : "bg-accent inset-shadow-[0_1px_0] inset-shadow-highlight/40 shadow-[0_2px_6px] shadow-shade/10",
-    )
-}
-
-export type BellTone = "info" | "action" | "invalid" | "live"
-
-const bellColors: Record<BellTone, { unread: string, read: string }> = {
-    info: { unread: "fill-sky-400 stroke-sky-400", read: "fill-none stroke-sky-500" },
-    action: { unread: "fill-amber-400 stroke-amber-400", read: "fill-none stroke-amber-500" },
-    invalid: { unread: "fill-none stroke-primary/40", read: "fill-none stroke-primary/40" },
-    live: { unread: "fill-emerald-400 stroke-emerald-400 animate-pulse", read: "fill-emerald-400 stroke-emerald-400 animate-pulse" },
-}
-
-interface StatusBellProps {
-    tone: BellTone
-    unread: boolean
-    className?: string
-}
-
-export function StatusBell({ tone, unread, className }: StatusBellProps) {
-
-    // opacity on the paths, not the svg, since animate-pulse animates the svg's own opacity
-    return (
-        <HatBell aria-hidden className={cn(
-            "size-6 shrink-0 drop-shadow-[0_1px_1px] drop-shadow-shade/30 *:opacity-60",
-            unread ? bellColors[tone].unread : bellColors[tone].read,
-            className,
-        )} />
-    )
-}
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
+import StatusBell, { BellTone } from "./StatusBell"
 
 function formatDay(date: Date): string {
 
@@ -52,10 +16,10 @@ function formatClock(date: Date): string {
 
 interface NotificationTimeProps {
     date: string
-    live?: boolean
+    live: boolean
 }
 
-export function NotificationTime({ date, live = false }: NotificationTimeProps) {
+function NotificationTime({ date, live }: NotificationTimeProps) {
 
     const parsed = new Date(date)
 
@@ -71,28 +35,66 @@ export function NotificationTime({ date, live = false }: NotificationTimeProps) 
     )
 }
 
-interface NotificationHeaderProps {
-    lead: ReactNode
+export interface NotificationCardProps {
+    tone: BellTone
+    unread: boolean
     title: string
     sub?: string
     state?: ReactNode
-    time: ReactNode
+    date: string
+    disabled?: boolean // button cards only
+    children?: ReactNode // makes the card expand to show them, instead of being a button
 }
 
-// spans only: it renders inside buttons
-export function NotificationHeader({ lead, title, sub, state, time }: NotificationHeaderProps) {
+export default function NotificationCard({ tone, unread, title, sub, state, date, disabled = false, children }: NotificationCardProps) {
 
-    return (
+    // unread colours each outer shadow itself: a shadow-color utility would recolour both layers
+    const boxClass = cn(
+        "rounded-md p-1 text-left font-normal border-white/25 transition-colors hover:bg-secondary/30",
+        unread && !disabled
+            ? "bg-linear-to-b from-secondary/60 to-secondary/25 inset-shadow-[0_1px_0] inset-shadow-sky-300/50 shadow-[0_2px_6px_rgb(0_0_0/0.1),0_-1px_0_var(--color-sky-200)]"
+            : "bg-accent inset-shadow-[0_1px_0] inset-shadow-highlight/40 shadow-[0_2px_6px] shadow-shade/10",
+    )
+
+    // spans only: it renders inside a button
+    const header = (
         <span className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-3 md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]">
             <span className="flex min-w-0 items-center gap-2.5">
-                {lead}
+                {children && <ChevronDown className="size-5 shrink-0 transition-[rotate] duration-200 group-data-[state=open]:rotate-180" />}
+                <StatusBell tone={tone} unread={unread} />
                 <span className="min-w-0 [overflow-wrap:anywhere]">
                     <span className="block font-semibold">{title}</span>
                     {sub && <span className="block text-sm text-primary/75">{sub}</span>}
                 </span>
             </span>
             <span className="justify-self-center">{state}</span>
-            <span className="justify-self-end text-right text-sm tabular-nums text-primary/60">{time}</span>
+            <span className="justify-self-end text-right text-sm tabular-nums text-primary/60">
+                <NotificationTime date={date} live={tone === "live"} />
+            </span>
         </span>
+    )
+
+    if (!children) {
+        return (
+            <button
+                type="button"
+                disabled={disabled}
+                className={cn(boxClass, "w-full cursor-pointer disabled:pointer-events-none disabled:opacity-60 disabled:grayscale")}
+            >
+                {header}
+            </button>
+        )
+    }
+
+    // pl-7.5 is the chevron plus its gap, so the content starts under the bell
+    return (
+        <Collapsible className={cn("group", boxClass)}>
+            <CollapsibleTrigger className="block w-full cursor-pointer select-none text-left">
+                {header}
+            </CollapsibleTrigger>
+            <CollapsibleContent className="overflow-hidden pl-7.5 data-[state=open]:animate-collapsible-down data-[state=closed]:animate-collapsible-up">
+                {children}
+            </CollapsibleContent>
+        </Collapsible>
     )
 }

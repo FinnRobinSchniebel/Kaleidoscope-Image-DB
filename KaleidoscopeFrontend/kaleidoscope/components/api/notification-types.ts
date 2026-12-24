@@ -28,6 +28,16 @@ export interface ImportReport {
     notes?: string[]
 }
 
+export interface ImportStats {
+    added: number
+    updated: number
+    pending: number
+    skipped: number
+    failed: number
+    missing: number
+    unchanged: number
+}
+
 export interface ImagePair {
     image_id: string
     candidate_image_id: string
