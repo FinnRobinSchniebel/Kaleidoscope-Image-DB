@@ -2,16 +2,15 @@
 
 import { useState } from "react"
 import useNotificationCounts from "@/components/KscopeSharedUI/notifications/useNotificationCounts"
-import NotificationFilterPanel, { NotificationFilter } from "./NotificationFilterPanel"
+import { NotificationFilter } from "./notificationFeed"
+import NotificationFilterPanel from "./NotificationFilterPanel"
 import Notifications from "./Notifications"
-import useNotificationFeed from "./useNotificationFeed"
-
-const countsInterval = 30 * 1000
+import useNotificationFeed, { checkInterval } from "./useNotificationFeed"
 
 export default function NotificationsPage() {
 
     const [filter, setFilter] = useState<NotificationFilter>("all")
-    const { counts, refreshCounts } = useNotificationCounts(countsInterval)
+    const { counts, refreshCounts } = useNotificationCounts(checkInterval)
     const { notifications, loaded, endRef } = useNotificationFeed(filter, refreshCounts)
 
     const selectFilter = (next: NotificationFilter) => {

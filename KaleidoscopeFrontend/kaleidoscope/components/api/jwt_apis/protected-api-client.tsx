@@ -2,8 +2,7 @@
 
 import { jwtDecode, JwtPayload } from "jwt-decode";
 import { apiSendRequest, GORequest } from "../apicaller";
-import { NewSessionToken } from "../authapi";
-import Cookies from "js-cookie";
+import { NewSessionToken, readSessionToken } from "../authapi";
 import { NextRouter, useRouter } from "next/router";
 
 
@@ -81,7 +80,7 @@ export class protectedAPI {
         if (verbos) console.log("Couldt create new session")
         return { status: status, response: "error" }
       }
-      protectedAPI.token = Cookies.get('session_token') ?? ''
+      protectedAPI.token = readSessionToken()
       this.fetchingNewToken = false
       return { status: 200, response: "good" }
     }

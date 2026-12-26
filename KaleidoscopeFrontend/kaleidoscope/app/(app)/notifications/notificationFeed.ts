@@ -1,6 +1,6 @@
-import { NotificationType } from "@/components/api/notifications/getNotificationCounts-api"
-import { Notification, NotificationPage } from "@/components/api/notifications/notification-types"
-import { NotificationFilter } from "./NotificationFilterPanel"
+import { Notification, NotificationPage, NotificationType, notificationTypes } from "@/components/api/notifications/notification-types"
+
+export type NotificationFilter = NotificationType | "all"
 
 export interface Feed {
     items: Notification[]
@@ -9,7 +9,11 @@ export interface Feed {
 
 export type Feeds = Partial<Record<NotificationFilter, Feed>>
 
-const notificationTypes: NotificationType[] = ["import_report", "suggested_merge", "pending_image_update"]
+// All's list and its checks count for every filter; any other counts only for itself.
+export function listCoveredFilters(filter: NotificationFilter): NotificationFilter[] {
+
+    return filter === "all" ? ["all", ...notificationTypes] : [filter]
+}
 
 function isNewer(fetched: Notification, known: Notification): boolean {
 
@@ -58,15 +62,15 @@ export function updateFeeds(feeds: Feeds, filter: NotificationFilter, feed: Feed
 
     next[filter] = feed
 
-    if (filter !== "all") return next
+    for (const covered of listCoveredFilters(filter)) {
 
-    for (const type of notificationTypes) {
+        if (covered === filter) continue
 
-        const items = feed.items.filter(n => n.type === type)
-        const known = next[type]
+        const items = feed.items.filter(n => n.type === covered)
+        const known = next[covered]
 
         // a cursor works for any type; either list at its end completes the merged one
-        next[type] = known
+        next[covered] = known
             ? { items: mergeNotifications(known.items, items), nextCursor: feed.nextCursor && known.nextCursor }
             : { items, nextCursor: feed.nextCursor }
     }

@@ -5,16 +5,18 @@ import Link from "next/link"
 import { useSearchParams } from "next/navigation"
 import { ChevronLeft } from "lucide-react"
 import { cn } from "@/lib/utils"
-import { NotificationCounts, NotificationType, needsAction, unreadTotal } from "@/components/api/notifications/getNotificationCounts-api"
+import { NotificationCounts, needsAction, unreadTotal } from "@/components/api/notifications/getNotificationCounts-api"
+import { notificationTypes } from "@/components/api/notifications/notification-types"
+import { NotificationFilter } from "./notificationFeed"
 
-export type NotificationFilter = NotificationType | "all"
+const filters: NotificationFilter[] = ["all", ...notificationTypes]
 
-const filters: [NotificationFilter, string][] = [
-    ["all", "All"],
-    ["import_report", "Imports"],
-    ["suggested_merge", "Merges"],
-    ["pending_image_update", "Updates"],
-]
+const filterLabels: Record<NotificationFilter, string> = {
+    all: "All",
+    import_report: "Imports",
+    suggested_merge: "Merges",
+    pending_image_update: "Updates",
+}
 
 type CountTone = "info" | "action"
 
@@ -118,7 +120,7 @@ interface NotificationGroupsProps {
 
 export default function NotificationFilterPanel({ active, counts, onSelect }: NotificationGroupsProps) {
 
-    const activeIndex = filters.findIndex(([filter]) => filter === active)
+    const activeIndex = filters.indexOf(active)
 
     // only the back link waits on the search params, so the filters render immediately
     return (
@@ -133,10 +135,10 @@ export default function NotificationFilterPanel({ active, counts, onSelect }: No
                     className="absolute inset-y-0 left-0 bg-accent transition-[translate] duration-300 ease-out motion-reduce:transition-none"
                     style={{ width: `${100 / filters.length}%`, translate: `${activeIndex * 100}%` }}
                 />
-                {filters.map(([filter, label]) => (
+                {filters.map(filter => (
                     <FilterButton
                         key={filter}
-                        label={label}
+                        label={filterLabels[filter]}
                         count={countFor(filter, counts)}
                         tone={countTone(filter, counts)}
                         active={filter === active}

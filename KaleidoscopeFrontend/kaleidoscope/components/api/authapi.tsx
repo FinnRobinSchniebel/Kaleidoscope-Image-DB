@@ -56,13 +56,18 @@ export async function LoginUser({username, password} : Args): Promise<{code : nu
         const decoded= jwtDecode<JWTLayout>(jwtFromMessage) 
         if(verbose) console.log(JSON.stringify(decoded))
         
-        Cookies.set('session_token', result.response.session_token, { expires: new Date((decoded.exp ?? 0) * 1000)})
+        Cookies.set(TokenKey, result.response.session_token, { expires: new Date((decoded.exp ?? 0) * 1000)})
 
          
         return {code: 200, text:'Login successful'}
     } 
     
     return {code: result.status, text: result.errorString ?? ''}
+}
+
+export function readSessionToken(): string {
+
+    return Cookies.get(TokenKey) ?? ''
 }
 
 export async function NewSessionToken() : Promise<number | undefined>{
@@ -75,7 +80,7 @@ export async function NewSessionToken() : Promise<number | undefined>{
     var result = await apiSendRequest(request)
     if ("response" in result && TokenKey in result.response){
         const decoded= jwtDecode<JWTLayout>(result.response.session_token) 
-        Cookies.set('session_token', result.response.session_token, { expires: new Date((decoded.exp ?? 0) * 1000)})
+        Cookies.set(TokenKey, result.response.session_token, { expires: new Date((decoded.exp ?? 0) * 1000)})
     } 
     return result.status
     
@@ -106,7 +111,7 @@ export async function LogOutUser(protApi: protectedAPI) : Promise<number>{
     if (result.status != 200){
         return result.status
     }
-    Cookies.remove("session_token")
+    Cookies.remove(TokenKey)
     Cookies.remove("refresh_token")
     protectedAPI.token = ""
      

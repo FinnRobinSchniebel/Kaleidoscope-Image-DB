@@ -56,7 +56,7 @@ function LoginForm() {
 
     }
     t()
-  })
+  }, [router, searchParams])
 
   return (
     <Card className="bg-foreground w-100 border-white/30 text-primary font-bold backdrop-blur-sm shadow-xl/30">

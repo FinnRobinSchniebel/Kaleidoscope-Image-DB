@@ -4,10 +4,9 @@ import getNotifications_api from "@/components/api/notifications/getNotification
 import { useProtected } from "@/components/api/jwt_apis/ProtectedProvider"
 import { Notification } from "@/components/api/notifications/notification-types"
 import usePolling from "@/components/KscopeSharedUI/usePolling"
-import { Feed, Feeds, fetchNewNotifications, mergeNotifications, updateFeeds } from "./notificationFeed"
-import { NotificationFilter } from "./NotificationFilterPanel"
+import { Feed, Feeds, NotificationFilter, fetchNewNotifications, listCoveredFilters, mergeNotifications, updateFeeds } from "./notificationFeed"
 
-const checkInterval = 30 * 1000
+export const checkInterval = 30 * 1000
 const settleDelay = 50
 
 const noItems: Notification[] = []
@@ -35,8 +34,7 @@ export default function useNotificationFeed(filter: NotificationFilter, onChange
 
         const now = Date.now()
 
-        if (filter === "all") checkedAt.current = { all: now, import_report: now, suggested_merge: now, pending_image_update: now }
-        else checkedAt.current[filter] = now
+        for (const covered of listCoveredFilters(filter)) checkedAt.current[covered] = now
     }, [filter])
 
     const lastCheckedAt = useCallback(

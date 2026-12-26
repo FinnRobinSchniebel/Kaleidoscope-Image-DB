@@ -1,7 +1,6 @@
 import { GORequest } from "../apicaller"
-import { NotificationType } from "./getNotificationCounts-api"
 import { protectedAPI } from "../jwt_apis/protected-api-client"
-import { NotificationPage } from "../notification-types"
+import { NotificationPage, NotificationType } from "./notification-types"
 
 const pageSize = 30
 

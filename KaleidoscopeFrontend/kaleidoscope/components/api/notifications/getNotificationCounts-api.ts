@@ -1,7 +1,6 @@
 import { GORequest } from "../apicaller"
 import { protectedAPI } from "../jwt_apis/protected-api-client"
-
-export type NotificationType = "import_report" | "suggested_merge" | "pending_image_update"
+import { NotificationType } from "./notification-types"
 
 export interface NotificationCounts {
     unread: Record<NotificationType, number>

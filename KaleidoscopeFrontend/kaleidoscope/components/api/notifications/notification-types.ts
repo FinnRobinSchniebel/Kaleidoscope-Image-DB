@@ -1,4 +1,6 @@
-import { NotificationType } from "./getNotificationCounts-api"
+export const notificationTypes = ["import_report", "suggested_merge", "pending_image_update"] as const
+
+export type NotificationType = typeof notificationTypes[number]
 
 export type Outcome = "completed" | "failed" | "cancelled"
 
