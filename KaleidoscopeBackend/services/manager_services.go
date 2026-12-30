@@ -108,18 +108,6 @@ func newSyncProgress(serviceName string) *syncProgress {
 	return &syncProgress{report: notification.NewImportReport(serviceName), unfinished: 1}
 }
 
-// addTask counts a task in. It returns false once the sync has ended.
-func (p *syncProgress) addTask() bool {
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.unfinished == 0 {
-		return false
-	}
-	p.unfinished++
-	return true
-}
-
 // finishTask counts one task, or the Sync call, out and records what it did.
 // The last one finishes the report and gets true: its caller must then call
 // completeSync. ctx is the user's context; a cancelled one means the sync was
@@ -146,7 +134,6 @@ func (p *syncProgress) finishTask(ctx context.Context, results []notification.It
 	return true
 }
 
-// liveImport returns the sync as it stands now.
 func (p *syncProgress) liveImport() notification.LiveImport {
 
 	p.mu.Lock()
@@ -198,7 +185,7 @@ type Scheduler struct {
 
 	// activeSyncs guards against a second concurrent sync for the same
 	// service+user, keyed by periodicKey(serviceName, userId). Held for the
-	// true duration of a run (see runSync), not just until the launching call
+	// true duration of a run (see completeSync), not just until the launching call
 	// returns, since a run's work may continue asynchronously after that.
 	activeSyncs sync.Map
 
@@ -275,6 +262,24 @@ func (s *Scheduler) provider(name string) (ServiceProvider, bool) {
 	return p, ok
 }
 
+// findUser returns ErrServiceNotConnected when userId isn't in serviceName's
+// rotation.
+func (s *Scheduler) findUser(serviceName, userId string) (*userEntry, error) {
+
+	ss, ok := s.service(serviceName)
+	if !ok {
+		return nil, fmt.Errorf("service %q not registered", serviceName)
+	}
+
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	u, exists := ss.byUser[userId]
+	if !exists {
+		return nil, fmt.Errorf("%w: %q", ErrServiceNotConnected, serviceName)
+	}
+	return u, nil
+}
+
 // IsRegisteredService reports whether a service provider has been registered under name.
 // API handlers should use this to validate a client-supplied service name before it is
 // used to build a DB field path (e.g. "services.<name>.credentials").
@@ -333,12 +338,8 @@ func (s *Scheduler) AddUser(serviceName, userId string) error {
 // rotation, i.e. has been added via AddUser (typically at credential connect
 // time) and not since removed via RemoveUser.
 func (s *Scheduler) IsUserRegistered(serviceName, userId string) bool {
-	ss, ok := s.service(serviceName)
-	if !ok {
-		return false
-	}
-	_, exists := ss.findUser(userId)
-	return exists
+	_, err := s.findUser(serviceName, userId)
+	return err == nil
 }
 
 // RegisteredServiceNames returns the names of every service integration
@@ -401,16 +402,13 @@ func (s *Scheduler) RemoveUser(serviceName, userId string) error {
 // rotation. ctx is the context the caller was given: it fails here once
 // cancelled, so a task that outlived a disconnect can't queue into the user's
 // next sync. Callers should treat a failure here as "stop chaining" and return
-// it. The task joins the user's active sync, unless that has already ended.
+// it; it already carries notification.ErrSyncStopped. The task joins the user's
+// active sync, unless that has already ended.
 func (s *Scheduler) Enqueue(ctx context.Context, serviceName, userId string, task Task) error {
-	ss, ok := s.service(serviceName)
-	if !ok {
-		return fmt.Errorf("service %q not registered", serviceName)
-	}
 
-	u, exists := ss.findUser(userId)
-	if !exists {
-		return fmt.Errorf("user %s is not registered for service %q", userId, serviceName)
+	u, err := s.findUser(serviceName, userId)
+	if err != nil {
+		return fmt.Errorf("%w: queueing a task: %w", notification.ErrSyncStopped, err)
 	}
 
 	var progress *syncProgress
@@ -422,14 +420,26 @@ func (s *Scheduler) Enqueue(ctx context.Context, serviceName, userId string, tas
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("queueing a %s task for user %s: %w", serviceName, userId, err)
+		return fmt.Errorf("%w: queueing a task: %w", notification.ErrSyncStopped, err)
 	}
 
 	if progress != nil && !progress.addTask() {
-		return fmt.Errorf("queueing a %s task for user %s: the sync has already ended", serviceName, userId)
+		return fmt.Errorf("%w: queueing a task: the sync has already ended", notification.ErrSyncStopped)
 	}
 	u.tasks = append(u.tasks, queuedTask{task: task, progress: progress})
 	return nil
+}
+
+// addTask returns false once the sync has ended.
+func (p *syncProgress) addTask() bool {
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.unfinished == 0 {
+		return false
+	}
+	p.unfinished++
+	return true
 }
 
 // WithUserLock runs fn while holding the same per-(service,user) lock that
@@ -441,14 +451,10 @@ func (s *Scheduler) Enqueue(ctx context.Context, serviceName, userId string, tas
 // is against exactly the credential-change path it's meant to guard against.
 // Returns an error without calling fn if the user isn't currently registered.
 func (s *Scheduler) WithUserLock(serviceName, userId string, fn func() error) error {
-	ss, ok := s.service(serviceName)
-	if !ok {
-		return fmt.Errorf("service %q not registered", serviceName)
-	}
 
-	u, exists := ss.findUser(userId)
-	if !exists {
-		return fmt.Errorf("user %s is not registered for service %q", userId, serviceName)
+	u, err := s.findUser(serviceName, userId)
+	if err != nil {
+		return err
 	}
 
 	u.mu.Lock()
@@ -570,18 +576,12 @@ func (s *Scheduler) SyncUser(serviceName, userId string) error {
 // runSync launches sync for userId on serviceName: it rejects a user who isn't
 // registered (ErrServiceNotConnected) before writing anything, guards against
 // a second concurrent run for the same service+user, stamps LastSynced, and
-// logs the launch as kind ("manual" or "periodic"). The guard is held until the
-// sync call and every task it led to have finished (see completeSync).
+// logs the launch as kind ("manual" or "periodic").
 func (s *Scheduler) runSync(serviceName, userId, kind string, sync SyncFunc) (err error) {
 
-	ss, ok := s.service(serviceName)
-	if !ok {
-		return fmt.Errorf("service %q not registered", serviceName)
-	}
-
-	user, registered := ss.findUser(userId)
-	if !registered {
-		return fmt.Errorf("%w: %q", ErrServiceNotConnected, serviceName)
+	user, err := s.findUser(serviceName, userId)
+	if err != nil {
+		return err
 	}
 
 	progress := newSyncProgress(serviceName)
@@ -636,9 +636,7 @@ func (s *Scheduler) IsSyncing(serviceName, userId string) bool {
 	return syncing
 }
 
-// ListLiveImports returns userId's running syncs, one per service at most, in no
-// particular order.
-func (s *Scheduler) ListLiveImports(userId string) []notification.LiveImport {
+func (s *Scheduler) ListLiveSyncs(userId string) []notification.LiveImport {
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -790,15 +788,6 @@ func (s *Scheduler) finishRegistrationChangeInBackground(serviceName, userId str
 		defer lock.Unlock()
 		s.finishRegistrationChange(serviceName, userId)
 	}()
-}
-
-// findUser returns userId's entry in ss, if they're in the rotation.
-func (ss *serviceScheduler) findUser(userId string) (*userEntry, bool) {
-
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
-	u, exists := ss.byUser[userId]
-	return u, exists
 }
 
 // ensureUser returns the userEntry for userId within ss, creating it and

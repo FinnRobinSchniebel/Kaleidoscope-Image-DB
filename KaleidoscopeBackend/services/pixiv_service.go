@@ -193,10 +193,7 @@ func SyncPixivBookmarks(ctx context.Context, userId string) error {
 	}
 
 	bookmarkSync := &pixivBookmarkSync{userId: userId, pixivUID: pixivUID, listed: make(map[string]bool)}
-	if err := enqueueBookmarkPage(ctx, bookmarkSync, pixiv.Public, 0); err != nil {
-		return fmt.Errorf("%w: %w", notification.ErrSyncStopped, err)
-	}
-	return nil
+	return enqueueBookmarkPage(ctx, bookmarkSync, pixiv.Public, 0)
 }
 
 // enqueueBookmarkPage adds a single bookmark-page task to the scheduler.
@@ -243,21 +240,17 @@ func processBookmarkPage(ctx context.Context, bookmarkSync *pixivBookmarkSync, r
 	}
 
 	// Chain to the next page, or move from public to private, or start the sweep.
-	var nextErr error
 	if next != 0 {
-		nextErr = enqueueBookmarkPage(ctx, bookmarkSync, restrict, next)
-	} else if restrict == pixiv.Public {
-		log.Printf("pixiv sync [%s]: public bookmarks done, starting private", userId)
-		nextErr = enqueueBookmarkPage(ctx, bookmarkSync, pixiv.Private, 0)
-	} else {
-		log.Printf("pixiv sync [%s]: bookmark pages done, starting the sweep", userId)
-		return results, startPixivSweep(ctx, bookmarkSync)
+		return results, enqueueBookmarkPage(ctx, bookmarkSync, restrict, next)
 	}
 
-	if nextErr != nil {
-		return results, fmt.Errorf("%w: %w", notification.ErrSyncStopped, nextErr)
+	if restrict == pixiv.Public {
+		log.Printf("pixiv sync [%s]: public bookmarks done, starting private", userId)
+		return results, enqueueBookmarkPage(ctx, bookmarkSync, pixiv.Private, 0)
 	}
-	return results, nil
+
+	log.Printf("pixiv sync [%s]: bookmark pages done, starting the sweep", userId)
+	return results, startPixivSweep(ctx, bookmarkSync)
 }
 
 // processBookmarkItems uses the page's DB snapshot only to decide what to do;
@@ -311,7 +304,7 @@ func processBookmarkItems(ctx context.Context, userId string, illusts []pixivmod
 		//enqueues if the illustration has not existing sets claiming it as a source.
 		if !exists {
 			if err := enqueueNewIllust(ctx, userId, il, isPrivate); err != nil {
-				err = fmt.Errorf("%w: queueing the download: %w", notification.ErrSyncStopped, err)
+				err = fmt.Errorf("queueing the download: %w", err)
 				results = append(results, notification.FailedItem(userId, idStr, bson.NilObjectID, err))
 			}
 			continue
@@ -331,7 +324,7 @@ func processBookmarkItems(ctx context.Context, userId string, illusts []pixivmod
 		//Update images route
 		if doesPixivSourceNeedImageCheckInAnySet(il, sets) {
 			if err := enqueuePixivImageCheck(ctx, userId, il, isPrivate, sets); err != nil {
-				err = fmt.Errorf("%w: queueing the image check: %w", notification.ErrSyncStopped, err)
+				err = fmt.Errorf("queueing the image check: %w", err)
 				results = append(results, notification.FailedItem(userId, idStr, bson.NilObjectID, err))
 			}
 			continue
@@ -416,7 +409,7 @@ func queueSweepLookups(ctx context.Context, bookmarkSync *pixivBookmarkSync, unl
 
 	userId, known := bookmarkSync.userId, bookmarkSync.knownWork
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("%w: %w", notification.ErrSyncStopped, err)
+		return err
 	}
 
 	sess, err := GetPixivSession(userId)
@@ -438,7 +431,7 @@ func queueSweepLookups(ctx context.Context, bookmarkSync *pixivBookmarkSync, unl
 		if err := enqueuePixivWorkTask(ctx, userId, func(ctx context.Context) ([]notification.ItemResult, error) {
 			return checkUnlistedPixivWork(ctx, userId, sourceID), nil
 		}); err != nil {
-			return fmt.Errorf("%w: %w", notification.ErrSyncStopped, err)
+			return err
 		}
 	}
 
@@ -452,9 +445,6 @@ func queueSweepLookups(ctx context.Context, bookmarkSync *pixivBookmarkSync, unl
 func startPixivSweep(ctx context.Context, bookmarkSync *pixivBookmarkSync) error {
 
 	userId := bookmarkSync.userId
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("%w: %w", notification.ErrSyncStopped, err)
-	}
 
 	//without a work known to exist, a glitch or the wrong account would look like every work left
 	if bookmarkSync.knownWork == 0 {
@@ -463,10 +453,6 @@ func startPixivSweep(ctx context.Context, bookmarkSync *pixivBookmarkSync) error
 	}
 
 	synced, err := imageset.FindSyncedSourceIDs(ctx, userId, pixivServiceName)
-	if errors.Is(err, context.Canceled) {
-		return fmt.Errorf("%w: %w", notification.ErrSyncStopped, err)
-	}
-
 	if err != nil {
 		return fmt.Errorf("%w: finding the works to sweep: %w", notification.ErrLibraryAccess, err)
 	}
@@ -482,12 +468,9 @@ func startPixivSweep(ctx context.Context, bookmarkSync *pixivBookmarkSync) error
 		return nil
 	}
 
-	if err := enqueuePixivWorkTask(ctx, userId, func(ctx context.Context) ([]notification.ItemResult, error) {
+	return enqueuePixivWorkTask(ctx, userId, func(ctx context.Context) ([]notification.ItemResult, error) {
 		return nil, queueSweepLookups(ctx, bookmarkSync, unlisted)
-	}); err != nil {
-		return fmt.Errorf("%w: %w", notification.ErrSyncStopped, err)
-	}
-	return nil
+	})
 }
 
 // pixivSourceStale reports whether src needs re-applying from listing item il,

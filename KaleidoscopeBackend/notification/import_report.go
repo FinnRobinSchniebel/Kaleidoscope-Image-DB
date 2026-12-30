@@ -80,7 +80,6 @@ func (r *ImportReport) Record(results ...ItemResult) {
 	}
 }
 
-// ImportStats counts a report's items per kind.
 type ImportStats struct {
 	Added     int `json:"added"`
 	Updated   int `json:"updated"`

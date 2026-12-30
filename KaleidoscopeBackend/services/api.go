@@ -202,11 +202,9 @@ func ListServices(c *fiber.Ctx) error {
 	return c.JSON(out)
 }
 
-// GetLiveSyncsMiddleWare adds the caller's running syncs to the live imports response. It
-// must run before notification.GetLiveImports.
 func GetLiveSyncsMiddleWare(c *fiber.Ctx) error {
 
 	userID := c.Locals("UserID").(string)
-	notification.AddLiveImports(c, DefaultScheduler.ListLiveImports(userID)...)
+	notification.AddLiveImports(c, DefaultScheduler.ListLiveSyncs(userID)...)
 	return c.Next()
 }

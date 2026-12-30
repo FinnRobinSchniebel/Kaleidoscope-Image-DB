@@ -123,10 +123,9 @@ func newTestScheduler(t *testing.T, cfg ServiceConfig, users ...string) (*Schedu
 func userContext(t *testing.T, s *Scheduler, user string) context.Context {
 
 	t.Helper()
-	ss, _ := s.service("svc")
-	entry, ok := ss.findUser(user)
-	if !ok {
-		t.Fatalf("user %s isn't registered", user)
+	entry, err := s.findUser("svc", user)
+	if err != nil {
+		t.Fatal(err)
 	}
 	return entry.ctx
 }
@@ -616,8 +615,8 @@ func TestOldTaskCannotQueueIntoNewSync(t *testing.T) {
 	fresh, endFreshCall := startTestSync(t, s, user)
 
 	close(release)
-	if err := <-queueErr; !errors.Is(err, context.Canceled) {
-		t.Errorf("the old task's Enqueue returned %v, want a cancellation", err)
+	if err := <-queueErr; !errors.Is(err, context.Canceled) || !errors.Is(err, notification.ErrSyncStopped) {
+		t.Errorf("the old task's Enqueue returned %v, want it stopped by a cancellation", err)
 	}
 	waitUntil(t, func() bool { return countPublished(user) == 1 }, "the old sync's report")
 	expectCancelled(t, user, 0)
@@ -759,17 +758,56 @@ func TestTasksOutsideARunningSync(t *testing.T) {
 	_, endCall := startTestSync(t, s, "outside-b")
 	endCall(nil)
 
-	ss, _ := s.service("svc")
-	entry, _ := ss.findUser("outside-b")
+	entry, err := s.findUser("svc", "outside-b")
+	if err != nil {
+		t.Fatal(err)
+	}
 	entry.mu.Lock()
 	queued := len(entry.tasks)
 	entry.mu.Unlock()
-	if late == nil || queued != 0 || countPublished("outside-b") != 1 {
-		t.Errorf("queueing into an ended sync returned %v, %d queued, %d reports; want an error, none and one", late, queued, countPublished("outside-b"))
+	if !errors.Is(late, notification.ErrSyncStopped) || queued != 0 || countPublished("outside-b") != 1 {
+		t.Errorf("queueing into an ended sync returned %v, %d queued, %d reports; want it stopped, none and one", late, queued, countPublished("outside-b"))
 	}
 }
 
-func TestListLiveImports(t *testing.T) {
+func TestFindUserErrors(t *testing.T) {
+
+	s, _ := newTestScheduler(t, ServiceConfig{}, "find-a")
+	if !s.IsUserRegistered("svc", "find-a") || s.IsUserRegistered("svc", "nobody") || s.IsUserRegistered("no-service", "find-a") {
+		t.Error("only find-a on svc is registered")
+	}
+
+	for _, test := range []struct {
+		service, user string
+		notConnected  bool
+	}{
+		{"svc", "nobody", true},
+		{"no-service", "find-a", false},
+	} {
+
+		queueErr := s.Enqueue(t.Context(), test.service, test.user, addedTask("1"))
+		if !errors.Is(queueErr, notification.ErrSyncStopped) || errors.Is(queueErr, ErrServiceNotConnected) != test.notConnected {
+			t.Errorf("%s on %s: Enqueue returned %v", test.user, test.service, queueErr)
+		}
+
+		lockErr := s.WithUserLock(test.service, test.user, func() error {
+			t.Errorf("%s on %s: WithUserLock ran its function", test.user, test.service)
+			return nil
+		})
+		syncErr := s.runSync(test.service, test.user, "manual", func(context.Context, string) error {
+			t.Errorf("%s on %s: runSync started a sync", test.user, test.service)
+			return nil
+		})
+		for name, err := range map[string]error{"WithUserLock": lockErr, "runSync": syncErr} {
+
+			if err == nil || errors.Is(err, ErrServiceNotConnected) != test.notConnected {
+				t.Errorf("%s on %s: %s returned %v", test.user, test.service, name, err)
+			}
+		}
+	}
+}
+
+func TestListLiveSyncs(t *testing.T) {
 
 	s, _ := newTestScheduler(t, ServiceConfig{}, "live-a", "live-b", "live-idle")
 	s.RegisterService("svc2", ServiceConfig{})
@@ -790,21 +828,21 @@ func TestListLiveImports(t *testing.T) {
 
 	//the queue is empty now, and the running task's result isn't recorded yet
 	want := notification.LiveImport{Kind: notification.LiveImportSync, Origin: "svc", Started: progress.report.Started, Stats: notification.ImportStats{Added: 1, Unchanged: 1}}
-	if live := s.ListLiveImports("live-a"); len(live) != 1 || live[0] != want {
+	if live := s.ListLiveSyncs("live-a"); len(live) != 1 || live[0] != want {
 		t.Errorf("live-a's imports: %+v, want only %+v", live, want)
 	}
 
-	if live := s.ListLiveImports("live-b"); len(live) != 1 || live[0].Stats != (notification.ImportStats{}) {
+	if live := s.ListLiveSyncs("live-b"); len(live) != 1 || live[0].Stats != (notification.ImportStats{}) {
 		t.Errorf("live-b's imports: %+v, want their own sync with nothing recorded", live)
 	}
 
-	if live := s.ListLiveImports("live-idle"); len(live) != 0 {
+	if live := s.ListLiveSyncs("live-idle"); len(live) != 0 {
 		t.Errorf("a user without a sync has %+v", live)
 	}
 
 	s.activeSyncs.Store(syncKey("svc2", "live-a"), newSyncProgress("svc2"))
 	origins := map[string]bool{}
-	for _, live := range s.ListLiveImports("live-a") {
+	for _, live := range s.ListLiveSyncs("live-a") {
 		origins[live.Origin] = true
 	}
 	if len(origins) != 2 || !origins["svc"] || !origins["svc2"] {
@@ -813,7 +851,7 @@ func TestListLiveImports(t *testing.T) {
 
 	close(release)
 	waitForSyncEnd(t, s, "live-a")
-	if live := s.ListLiveImports("live-a"); len(live) != 1 || live[0].Origin != "svc2" {
+	if live := s.ListLiveSyncs("live-a"); len(live) != 1 || live[0].Origin != "svc2" {
 		t.Errorf("after svc's sync ended: %+v, want only svc2's", live)
 	}
 }
@@ -834,7 +872,7 @@ func TestLastLiveStatsMatchTheReport(t *testing.T) {
 
 	var last []notification.LiveImport
 	hookPublish(user, func() error {
-		last = s.ListLiveImports(user)
+		last = s.ListLiveSyncs(user)
 		return nil
 	})
 	s.Start()
@@ -861,7 +899,7 @@ func TestLiveStatsWhileRecording(t *testing.T) {
 		readers.Go(func() {
 			for last := 0; last < tasks; {
 
-				live := s.ListLiveImports(user)
+				live := s.ListLiveSyncs(user)
 				if len(live) != 1 || live[0].Stats.Added < last {
 					t.Errorf("%+v after %d items were added", live, last)
 					return

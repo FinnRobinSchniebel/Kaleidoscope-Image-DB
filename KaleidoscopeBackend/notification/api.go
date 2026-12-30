@@ -194,13 +194,11 @@ func MarkReadHandler(c *fiber.Ctx) error {
 	return c.JSON(fiber.Map{"read": hexes})
 }
 
-// LiveImportKind names the kind of import a LiveImport is.
 type LiveImportKind string
 
 const LiveImportSync LiveImportKind = "sync"
 
-// LiveImport is one running import as the API sends it. Kind, Origin and
-// Started together identify the run.
+// A LiveImport's Kind, Origin and Started together identify the run.
 type LiveImport struct {
 	Kind    LiveImportKind `json:"kind"`
 	Origin  string         `json:"origin"` //as in ImportReport
@@ -210,16 +208,15 @@ type LiveImport struct {
 
 const liveImportsKey = "LiveImports"
 
-// AddLiveImports adds imports to the ones GetLiveImports sends for this request.
-// Every kind of import adds its own in a handler before GetLiveImports.
+// AddLiveImports is called by each kind of import's own handler, which must run
+// before GetLiveImports and add only the caller's imports.
 func AddLiveImports(c *fiber.Ctx, imports ...LiveImport) {
 	added, _ := c.Locals(liveImportsKey).([]LiveImport)
 	c.Locals(liveImportsKey, append(added, imports...))
 }
 
-// GetLiveImports serves GET /api/notifications/liveimports: the running imports
-// the handlers before it added, oldest first. Each of those must add only the
-// caller's.
+// GetLiveImports serves GET /api/notifications/liveimports: what AddLiveImports
+// was given, oldest first.
 func GetLiveImports(c *fiber.Ctx) error {
 
 	added, _ := c.Locals(liveImportsKey).([]LiveImport)

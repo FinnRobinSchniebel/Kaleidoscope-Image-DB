@@ -176,7 +176,6 @@ func TestSyncCallIsCounted(t *testing.T) {
 			return err
 		}
 
-		ss, _ := s.service(service)
 		waitUntil(t, func() bool {
 			value, _ := s.activeSyncs.Load(syncKey(service, userId))
 			progress := value.(*syncProgress)
@@ -186,9 +185,13 @@ func TestSyncCallIsCounted(t *testing.T) {
 		}, "the first task")
 
 		//one more task through the loop, so an early end would have been published by now
-		entry, _ := ss.findUser(other)
+		entry, err := s.findUser(service, other)
+		if err != nil {
+			return err
+		}
+
 		ran := make(chan struct{})
-		err := s.Enqueue(entry.ctx, service, other, func(context.Context) ([]notification.ItemResult, error) {
+		err = s.Enqueue(entry.ctx, service, other, func(context.Context) ([]notification.ItemResult, error) {
 			close(ran)
 			return nil, nil
 		})
@@ -414,7 +417,7 @@ func TestEndedSyncsAreNotLive(t *testing.T) {
 		}
 		waitFor(t, running, "the sync's task")
 
-		live := s.ListLiveImports(u)
+		live := s.ListLiveSyncs(u)
 		if len(live) != 1 || !live[0].Started.After(lastStarted) {
 			t.Fatalf("%s: running syncs %+v, want one started after %v", test.outcome, live, lastStarted)
 		}
@@ -425,7 +428,7 @@ func TestEndedSyncsAreNotLive(t *testing.T) {
 			if err := s.RemoveService(service, u); err != nil {
 				t.Fatal(err)
 			}
-			if live := s.ListLiveImports(u); len(live) != 0 {
+			if live := s.ListLiveSyncs(u); len(live) != 0 {
 				t.Errorf("%+v is listed after a disconnect", live)
 			}
 		}
@@ -436,7 +439,7 @@ func TestEndedSyncsAreNotLive(t *testing.T) {
 			t.Errorf("the sync ended as %s, want %s", report.Outcome, test.outcome)
 		}
 
-		if live := s.ListLiveImports(u); len(live) != 0 {
+		if live := s.ListLiveSyncs(u); len(live) != 0 {
 			t.Errorf("a %s sync is still listed: %+v", test.outcome, live)
 		}
 

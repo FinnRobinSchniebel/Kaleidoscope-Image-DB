@@ -39,9 +39,9 @@ const notificationDbName = "notifications"
 const LowResPathAppend = "low/"
 const MaxFileSize = 5 * 1024 * 1024 * 1024
 
-// appConfig is the API's Fiber config. note: Immutable must stay on. Without it,
-// Fiber reuses the memory of request values, and syncs and registration changes
-// keep the service name after their request ends.
+// note: Immutable must stay on. Without it, Fiber reuses the memory of request
+// values, and syncs and registration changes keep the service name after their
+// request ends.
 var appConfig = fiber.Config{BodyLimit: MaxFileSize, Immutable: true}
 
 // readSecret reads a Docker/Compose file secret mounted at /run/secrets/<name>,
@@ -251,7 +251,7 @@ func StartAPI() {
 	app.Get("/api/notifications", authutil.AuthSessionToken, notification.ListNotificationsHandler)
 	app.Get("/api/notifications/counts", authutil.AuthSessionToken, notification.NotificationCountsHandler)
 	app.Post("/api/notifications/read", authutil.AuthSessionToken, notification.MarkReadHandler)
-	app.Get("/api/notifications/liveimports", authutil.AuthSessionToken, services.GetLiveSyncsMiddleWare, notification.GetLiveImports) //each kind of import adds its running ones before GetLiveImports
+	app.Get("/api/notifications/liveimports", authutil.AuthSessionToken, services.GetLiveSyncsMiddleWare, notification.GetLiveImports)
 
 	//get all author names
 

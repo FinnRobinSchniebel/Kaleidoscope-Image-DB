@@ -349,7 +349,7 @@ func TestProcessBookmarkItemsQueuesImageChecks(t *testing.T) {
 		t.Errorf("work 1's copy: LastChecked %v, want it left for the check to stamp", got)
 	}
 
-	enqueuePixivWorkTask = func(context.Context, string, Task) error { return errors.New("not in the rotation") }
+	enqueuePixivWorkTask = func(context.Context, string, Task) error { return notification.ErrSyncStopped }
 	items = processBookmarkItems(context.Background(), user, []pixivmodel.Illust{listed(1)}, false)
 	if len(items) != 1 || items[0].Kind != notification.ItemFailed || items[0].Ref != "1" || items[0].Reason != notification.ErrSyncStopped.Error() {
 		t.Errorf("failed queue: %+v, want one failed item for work 1 with the stopped reason", items)
@@ -846,8 +846,8 @@ func TestSweepRunsAfterTheLastPage(t *testing.T) {
 	bookmarkSync, queueErr = newSync(), notInRotation
 	_, err = processBookmarkPage(ctx, bookmarkSync, pixiv.Private, 0)
 	queueErr = nil
-	if attempts != 1 || len(queued) != 0 || !errors.Is(err, notInRotation) || !errors.Is(err, notification.ErrSyncStopped) {
-		t.Errorf("f) first task: %d attempts, %d queued, error %v; want one failed attempt returned as stopped", attempts, len(queued), err)
+	if attempts != 1 || len(queued) != 0 || !errors.Is(err, notInRotation) {
+		t.Errorf("f) first task: %d attempts, %d queued, error %v; want one failed attempt returned", attempts, len(queued), err)
 	}
 
 	bookmarkSync = newSync()
@@ -858,8 +858,8 @@ func TestSweepRunsAfterTheLastPage(t *testing.T) {
 	queueErr, attempts = notInRotation, 0
 	_, err = queued[0](ctx)
 	queueErr = nil
-	if attempts != 1 || !errors.Is(err, notInRotation) || !errors.Is(err, notification.ErrSyncStopped) {
-		t.Errorf("f) lookups: %d attempts, error %v; want queueing stopped at the first failure, returned as stopped", attempts, err)
+	if attempts != 1 || !errors.Is(err, notInRotation) {
+		t.Errorf("f) lookups: %d attempts, error %v; want queueing stopped at the first failure, returned", attempts, err)
 	}
 
 	//g) the sync was stopped during the last page
@@ -867,8 +867,17 @@ func TestSweepRunsAfterTheLastPage(t *testing.T) {
 	cancel()
 	bookmarkSync = newSync()
 	_, err = processBookmarkPage(stopped, bookmarkSync, pixiv.Private, 0)
-	if len(queued) != 0 || !errors.Is(err, notification.ErrSyncStopped) || errors.Is(err, notification.ErrLibraryAccess) {
-		t.Errorf("g) %d tasks queued, error %v; want none and the sync stopped", len(queued), err)
+	if len(queued) != 0 || !errors.Is(err, context.Canceled) {
+		t.Errorf("g) %d tasks queued, error %v; want none and the cancellation", len(queued), err)
+	}
+
+	bookmarkSync = newSync()
+	if _, err := processBookmarkPage(ctx, bookmarkSync, pixiv.Private, 0); len(queued) != 1 || err != nil {
+		t.Fatalf("g) %d tasks queued with %v, want the sweep's first task", len(queued), err)
+	}
+
+	if _, err := queued[0](stopped); len(queued) != 1 || len(asked) != 0 || !errors.Is(err, context.Canceled) {
+		t.Errorf("g) first task: %d tasks queued, asked %v, error %v; want no lookup, no request and the cancellation", len(queued), asked, err)
 	}
 
 	//h) the known work isn't returned
