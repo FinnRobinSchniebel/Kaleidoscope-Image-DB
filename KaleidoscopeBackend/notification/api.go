@@ -164,14 +164,15 @@ func NotificationCountsHandler(c *fiber.Ctx) error {
 func MarkReadHandler(c *fiber.Ctx) error {
 
 	userID := c.Locals("UserID").(string)
-	if len(c.Body()) > maxMarkReadBody {
+	raw := c.Body()
+	if len(raw) > maxMarkReadBody {
 		return c.Status(fiber.StatusRequestEntityTooLarge).SendString(fmt.Sprintf("the request body is over %d bytes", maxMarkReadBody))
 	}
 
 	var body struct {
 		IDs []string `json:"ids"`
 	}
-	if err := json.Unmarshal(c.Body(), &body); err != nil {
+	if err := json.Unmarshal(raw, &body); err != nil {
 		return c.Status(fiber.StatusBadRequest).SendString(`the body must be JSON like {"ids": ["<notification id>"]}`)
 	}
 
@@ -191,4 +192,38 @@ func MarkReadHandler(c *fiber.Ctx) error {
 		hexes[i] = id.Hex()
 	}
 	return c.JSON(fiber.Map{"read": hexes})
+}
+
+// LiveImportKind names the kind of import a LiveImport is.
+type LiveImportKind string
+
+const LiveImportSync LiveImportKind = "sync"
+
+// LiveImport is one running import as the API sends it. Kind, Origin and
+// Started together identify the run.
+type LiveImport struct {
+	Kind    LiveImportKind `json:"kind"`
+	Origin  string         `json:"origin"` //as in ImportReport
+	Started time.Time      `json:"started"`
+	Stats   ImportStats    `json:"stats"`
+}
+
+const liveImportsKey = "LiveImports"
+
+// AddLiveImports adds imports to the ones GetLiveImports sends for this request.
+// Every kind of import adds its own in a handler before GetLiveImports.
+func AddLiveImports(c *fiber.Ctx, imports ...LiveImport) {
+	added, _ := c.Locals(liveImportsKey).([]LiveImport)
+	c.Locals(liveImportsKey, append(added, imports...))
+}
+
+// GetLiveImports serves GET /api/notifications/liveimports: the running imports
+// the handlers before it added, oldest first. Each of those must add only the
+// caller's.
+func GetLiveImports(c *fiber.Ctx) error {
+
+	added, _ := c.Locals(liveImportsKey).([]LiveImport)
+	imports := append([]LiveImport{}, added...) //never nil, so none is [] and not null
+	slices.SortStableFunc(imports, func(a, b LiveImport) int { return a.Started.Compare(b.Started) })
+	return c.JSON(fiber.Map{"imports": imports})
 }

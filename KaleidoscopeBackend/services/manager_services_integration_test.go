@@ -6,6 +6,7 @@ import (
 	"Kaleidoscopedb/Backend/KaleidoscopeBackend/imageset"
 	"Kaleidoscopedb/Backend/KaleidoscopeBackend/notification"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http/httptest"
@@ -21,29 +22,39 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
-// fakeProvider accepts any credentials; Sync counts its calls and finishes at once.
+// fakeProvider accepts any credentials; Sync counts its calls and queues nothing.
+// sync and onRemoved replace what Sync and OnCredentialsRemoved do, if set.
 type fakeProvider struct {
-	name  string
-	syncs atomic.Int32
+	name      string
+	syncs     atomic.Int32
+	sync      SyncFunc
+	onRemoved func(userId string)
 }
 
 func (p *fakeProvider) Name() string                                  { return p.name }
 func (p *fakeProvider) Config() ServiceConfig                         { return ServiceConfig{} }
 func (p *fakeProvider) TestCredentials(string, ExternalApiKeys) error { return nil }
 func (p *fakeProvider) OnCredentialsUpdated(string, ExternalApiKeys)  {}
-func (p *fakeProvider) OnCredentialsRemoved(string)                   {}
 
-func (p *fakeProvider) Sync(_ string, done func(error)) error {
+func (p *fakeProvider) OnCredentialsRemoved(userId string) {
+	if p.onRemoved != nil {
+		p.onRemoved(userId)
+	}
+}
+
+func (p *fakeProvider) Sync(ctx context.Context, userId string) error {
 	p.syncs.Add(1)
-	done(nil)
+	if p.sync != nil {
+		return p.sync(ctx, userId)
+	}
 	return nil
 }
 
 // newUserApp returns a fiber app whose first middleware sets UserID to userID,
-// as authutil.AuthSessionToken does.
+// as authutil.AuthSessionToken does. Immutable is on, as in main's appConfig.
 func newUserApp(userID string) *fiber.App {
 
-	app := fiber.New()
+	app := fiber.New(fiber.Config{Immutable: true})
 	app.Use(func(c *fiber.Ctx) error {
 		c.Locals("UserID", userID)
 		return c.Next()
@@ -140,6 +151,298 @@ func TestUnconnectedSyncActionsRejected(t *testing.T) {
 	status, body := sendForm(t, keptApp, "GET", schedule, "")
 	if status != fiber.StatusOK || !strings.Contains(body, `"sync_interval_hours":24`) || !strings.Contains(body, "2026-11-01T12:00:00Z") {
 		t.Errorf("e: sync info for a disconnected user answered %d %s, want 200 with the kept interval and last synced", status, body)
+	}
+}
+
+func TestSyncCallIsCounted(t *testing.T) {
+
+	useServicesTestDatabase(t)
+	const service, u, other = "fake", "call-user-u", "call-user-other"
+	provider := &fakeProvider{name: service}
+	s := NewScheduler()
+	s.RegisterProvider(provider)
+	for _, user := range []string{u, other} {
+		if err := s.AddUser(service, user); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Start()
+	t.Cleanup(s.Stop)
+
+	//the first task has been counted out once the other user's task runs, all before the call returns
+	outlivesItsTask := func(ctx context.Context, userId string) error {
+
+		if err := s.Enqueue(ctx, service, userId, addedTask("1")); err != nil {
+			return err
+		}
+
+		ss, _ := s.service(service)
+		waitUntil(t, func() bool {
+			value, _ := s.activeSyncs.Load(syncKey(service, userId))
+			progress := value.(*syncProgress)
+			progress.mu.Lock()
+			defer progress.mu.Unlock()
+			return len(progress.report.Added) == 1
+		}, "the first task")
+
+		//one more task through the loop, so an early end would have been published by now
+		entry, _ := ss.findUser(other)
+		ran := make(chan struct{})
+		err := s.Enqueue(entry.ctx, service, other, func(context.Context) ([]notification.ItemResult, error) {
+			close(ran)
+			return nil, nil
+		})
+		if err != nil {
+			return err
+		}
+		waitFor(t, ran, "the other user's task")
+
+		if !s.IsSyncing(service, userId) || countPublished(userId) != 0 {
+			t.Error("the sync ended before its Sync call returned")
+		}
+		return nil
+	}
+
+	for _, test := range []struct {
+		name    string
+		sync    SyncFunc
+		outcome notification.Outcome
+		reason  string
+		added   int
+	}{
+		{"queues nothing", nil, notification.OutcomeCompleted, "", 0},
+		{"returns an error", func(context.Context, string) error { return notification.ErrServiceSignIn }, notification.OutcomeFailed, notification.ErrServiceSignIn.Error(), 0},
+		{"panics", func(context.Context, string) error { panic("a bug in Sync") }, notification.OutcomeFailed, "server error", 0},
+		{"outlives its first task", outlivesItsTask, notification.OutcomeCompleted, "", 1},
+	} {
+
+		resetPublished(u)
+		provider.sync = test.sync
+		var err error
+		panicked := func() (panicked bool) {
+			defer func() { panicked = recover() != nil }()
+			err = s.SyncUser(service, u)
+			return
+		}()
+
+		if errors.Is(err, ErrSyncInProgress) {
+			t.Fatalf("%s: refused, so the sync before it was never released", test.name)
+		}
+
+		if panicked != (test.name == "panics") || (err != nil) != (test.name == "returns an error") {
+			t.Errorf("%s: SyncUser panicked %t and returned %v", test.name, panicked, err)
+		}
+
+		report := lastPublished(u)
+		if countPublished(u) != 1 || report == nil || s.IsSyncing(service, u) {
+			t.Fatalf("%s: %d reports, still active %t; want one and the sync released", test.name, countPublished(u), s.IsSyncing(service, u))
+		}
+
+		if report.Origin != service || report.Outcome != test.outcome || report.Error != test.reason || len(report.Added) != test.added {
+			t.Errorf("%s: report %+v, want %s with %q and %d added items", test.name, report, test.outcome, test.reason, test.added)
+		}
+	}
+}
+
+func TestSyncStartedDuringDisconnect(t *testing.T) {
+
+	useServicesTestDatabase(t)
+	const service, u = "fake", "during-user-u"
+	resetPublished(u)
+	provider := &fakeProvider{name: service}
+	s := NewScheduler()
+	s.RegisterProvider(provider)
+	if err := s.AddService(service, u, ExternalApiKeys{Key1: "k"}); err != nil {
+		t.Fatal(err)
+	}
+	s.registrationTasks.Wait()
+
+	//the scheduler isn't started, so the sync's task is still queued when RemoveUser runs
+	provider.sync = func(ctx context.Context, userId string) error {
+		return s.Enqueue(ctx, service, userId, addedTask("never runs"))
+	}
+	provider.onRemoved = func(userId string) {
+		if err := s.SyncUser(service, userId); err != nil {
+			t.Errorf("starting the sync: %v", err)
+		}
+	}
+
+	if err := s.RemoveService(service, u); err != nil {
+		t.Fatal(err)
+	}
+	s.registrationTasks.Wait()
+
+	expectCancelled(t, u, 0)
+	if provider.syncs.Load() != 1 || s.IsSyncing(service, u) {
+		t.Errorf("%d syncs started, still active %t; want one, released", provider.syncs.Load(), s.IsSyncing(service, u))
+	}
+}
+
+func TestLiveSyncsRoute(t *testing.T) {
+
+	useServicesTestDatabase(t)
+	const service, u, w, idle = "fake", "live-route-u", "live-route-w", "live-route-idle"
+	resetPublished(u, w)
+	oldScheduler, s := DefaultScheduler, NewScheduler()
+	DefaultScheduler = s
+	var syncs sync.WaitGroup
+	t.Cleanup(func() {
+		syncs.Wait()
+		s.Stop()
+		DefaultScheduler = oldScheduler
+	})
+
+	//each user's sync adds as many items as set here, and its Sync call returns on release
+	items := map[string]int{u: 2, w: 1}
+	released, release := make(map[string]context.Context), make(map[string]context.CancelFunc)
+	for user := range items {
+		released[user], release[user] = context.WithCancel(t.Context())
+	}
+
+	s.RegisterProvider(&fakeProvider{name: service, sync: func(ctx context.Context, userId string) error {
+
+		for range items[userId] {
+			if err := s.Enqueue(ctx, service, userId, addedTask("1")); err != nil {
+				return err
+			}
+		}
+		<-released[userId].Done()
+		return nil
+	}})
+	s.Start()
+
+	get := func(user string) (body string, imports []notification.LiveImport) {
+
+		t.Helper()
+		app := newUserApp(user)
+		app.Get("/api/notifications/liveimports", GetLiveSyncsMiddleWare, notification.GetLiveImports)
+		status, body := sendForm(t, app, "GET", "/api/notifications/liveimports", "")
+		var response struct {
+			Imports []notification.LiveImport `json:"imports"`
+		}
+		if err := json.Unmarshal([]byte(body), &response); status != fiber.StatusOK || err != nil {
+			t.Fatalf("%s: %d %s, %v", user, status, body, err)
+		}
+		return body, response.Imports
+	}
+
+	for _, user := range []string{u, w} {
+		if err := s.AddUser(service, user); err != nil {
+			t.Fatal(err)
+		}
+		syncs.Go(func() { s.SyncUser(service, user) })
+	}
+
+	for _, user := range []string{u, w} {
+
+		waitUntil(t, func() bool {
+			_, imports := get(user)
+			return len(imports) == 1 && imports[0].Stats.Added == items[user]
+		}, "the items of "+user)
+
+		body, imports := get(user)
+		if imports[0].Kind != notification.LiveImportSync || imports[0].Origin != service || imports[0].Started.IsZero() {
+			t.Errorf("%s: %+v", user, imports[0])
+		}
+
+		if strings.Contains(body, "live-route") {
+			t.Errorf("%s: the response holds a user ID: %s", user, body)
+		}
+	}
+
+	if body, _ := get(idle); body != `{"imports":[]}` {
+		t.Errorf("a user without a sync gets %s", body)
+	}
+
+	release[u]()
+	waitUntil(t, func() bool { return !s.IsSyncing(service, u) }, "u's sync to end")
+	if _, imports := get(u); len(imports) != 0 {
+		t.Errorf("u's ended sync is still listed: %+v", imports)
+	}
+
+	if _, imports := get(w); len(imports) != 1 {
+		t.Errorf("w has %+v after u's sync ended, want their own sync", imports)
+	}
+}
+
+func TestEndedSyncsAreNotLive(t *testing.T) {
+
+	useServicesTestDatabase(t)
+	const service, u = "fake", "live-ended-user"
+	resetPublished(u)
+	provider := &fakeProvider{name: service}
+	s := NewScheduler()
+	s.RegisterProvider(provider)
+	s.Start()
+	t.Cleanup(s.Stop)
+
+	connect := func() {
+
+		t.Helper()
+		if err := s.AddService(service, u, ExternalApiKeys{Key1: "k"}); err != nil {
+			t.Fatal(err)
+		}
+		s.registrationTasks.Wait()
+	}
+	connect()
+
+	var lastStarted time.Time
+	for _, test := range []struct {
+		outcome notification.Outcome
+		taskErr error
+	}{
+		{notification.OutcomeCompleted, nil},
+		{notification.OutcomeFailed, errors.New("a task failed")},
+		{notification.OutcomeCancelled, nil},
+		{notification.OutcomeCompleted, nil},
+	} {
+
+		resetPublished(u)
+		running, release := make(chan struct{}), make(chan struct{})
+		provider.sync = func(ctx context.Context, userId string) error {
+			return s.Enqueue(ctx, service, userId, func(context.Context) ([]notification.ItemResult, error) {
+				close(running)
+				<-release
+				return nil, test.taskErr
+			})
+		}
+
+		//Windows moves its clock in steps, so two syncs could start at the same time
+		waitUntil(t, func() bool { return time.Now().After(lastStarted) }, "the clock to move")
+		if err := s.SyncUser(service, u); err != nil {
+			t.Fatalf("%s: %v", test.outcome, err)
+		}
+		waitFor(t, running, "the sync's task")
+
+		live := s.ListLiveImports(u)
+		if len(live) != 1 || !live[0].Started.After(lastStarted) {
+			t.Fatalf("%s: running syncs %+v, want one started after %v", test.outcome, live, lastStarted)
+		}
+		lastStarted = live[0].Started
+
+		//a disconnect takes the sync off the list before its running task ends
+		if test.outcome == notification.OutcomeCancelled {
+			if err := s.RemoveService(service, u); err != nil {
+				t.Fatal(err)
+			}
+			if live := s.ListLiveImports(u); len(live) != 0 {
+				t.Errorf("%+v is listed after a disconnect", live)
+			}
+		}
+
+		close(release)
+		waitUntil(t, func() bool { return countPublished(u) == 1 && !s.IsSyncing(service, u) }, "the sync to end")
+		if report := lastPublished(u); report.Outcome != test.outcome {
+			t.Errorf("the sync ended as %s, want %s", report.Outcome, test.outcome)
+		}
+
+		if live := s.ListLiveImports(u); len(live) != 0 {
+			t.Errorf("a %s sync is still listed: %+v", test.outcome, live)
+		}
+
+		if test.outcome == notification.OutcomeCancelled {
+			connect()
+		}
 	}
 }
 

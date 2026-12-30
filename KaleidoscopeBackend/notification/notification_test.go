@@ -33,6 +33,22 @@ func TestImportReportRecord(t *testing.T) {
 	}
 }
 
+func TestImportReportStats(t *testing.T) {
+
+	r := NewImportReport("pixiv")
+	kinds := []ItemKind{ItemAdded, ItemUpdated, ItemPending, ItemSkipped, ItemFailed, ItemMissing, ItemUnchanged}
+	for i, kind := range kinds {
+		for range i + 1 {
+			r.Record(ItemResult{Kind: kind})
+		}
+	}
+
+	want := ImportStats{Added: 1, Updated: 2, Pending: 3, Skipped: 4, Failed: 5, Missing: 6, Unchanged: 7}
+	if got := r.Stats(); got != want {
+		t.Errorf("stats %+v, want %+v", got, want)
+	}
+}
+
 func TestNewNotification(t *testing.T) {
 	now := time.Date(2026, 10, 9, 12, 0, 0, 0, time.UTC)
 	report := func(outcome Outcome, results ...ItemResult) *ImportReport {

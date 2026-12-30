@@ -20,6 +20,7 @@ var (
 	ErrSuggestionSaveFailed = errors.New("couldn't save the merge suggestion")
 	ErrLibraryAccess        = errors.New("couldn't read or update your library")
 	ErrSyncStopped          = errors.New("the sync was stopped")
+	ErrSyncCancelled        = errors.New("the sync was cancelled")
 )
 
 const serverErrorReason = "server error"
@@ -38,6 +39,7 @@ var userReasons = []error{
 	ErrSuggestionSaveFailed,
 	ErrLibraryAccess,
 	ErrSyncStopped,
+	ErrSyncCancelled,
 }
 
 // reasonFor returns the text of the first user reason in err's chain, or

@@ -28,15 +28,17 @@ func TestSavePixivIllustNoURLs(t *testing.T) {
 }
 
 func TestBookmarkPageFailureStoresReason(t *testing.T) {
-	// DefaultScheduler has no services registered here, so both the session
-	// and queueing the end of the sync fail before any DB or network call.
+	// DefaultScheduler has no services registered here, so the session fails
+	// before any DB or network call.
+	items, err := processBookmarkPage(context.Background(), &pixivBookmarkSync{userId: "user1", pixivUID: 1, listed: make(map[string]bool)}, pixiv.Public, 0)
+	if err == nil || len(items) != 0 {
+		t.Fatalf("a page without a session returned %+v and %v, want only an error", items, err)
+	}
+
 	report := notification.NewImportReport(pixivServiceName)
-	done := func(err error) { report.Finish(notification.OutcomeFailed, err) }
-
-	processBookmarkPage(context.Background(), &pixivBookmarkSync{userId: "user1", pixivUID: 1, done: done, listed: make(map[string]bool)}, pixiv.Public, 0)
-
-	if report.Error != notification.ErrSyncStopped.Error() {
-		t.Errorf("report Error = %q, want only %q", report.Error, notification.ErrSyncStopped.Error())
+	report.Finish(notification.OutcomeFailed, err)
+	if report.Error != "server error" {
+		t.Errorf("report Error = %q, want only \"server error\"", report.Error)
 	}
 }
 

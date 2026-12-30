@@ -13,6 +13,7 @@ func TestReasonFor(t *testing.T) {
 	sentinels := []error{
 		ErrServiceSettings, ErrServiceSignIn, ErrServiceRequest, ErrServiceLookup, ErrDownloadFailed,
 		ErrImageTooLarge, ErrSaveFailed, ErrSuggestionSaveFailed, ErrLibraryAccess, ErrSyncStopped,
+		ErrSyncCancelled,
 	}
 	for _, sentinel := range sentinels {
 		wrapped := fmt.Errorf("outer: %w", fmt.Errorf("%w: inner: %w", sentinel, errors.New("raw detail")))

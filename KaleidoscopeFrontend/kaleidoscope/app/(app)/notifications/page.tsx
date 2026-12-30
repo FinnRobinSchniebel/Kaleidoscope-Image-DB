@@ -23,7 +23,7 @@ export default function NotificationsPage() {
     return (
         <div className="flex flex-1 flex-col pb-(--nav-h) [--filter-h:50px] md:[--filter-h:54px]">
             <NotificationFilterPanel active={filter} counts={counts} onSelect={selectFilter} />
-            {/* no live imports until their API exists */}
+            {/* no live imports until this screen polls their API */}
             <Notifications notifications={notifications} liveImports={[]} loaded={loaded} endRef={endRef} />
         </div>
     )

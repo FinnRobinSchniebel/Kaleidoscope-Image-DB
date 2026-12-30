@@ -80,6 +80,29 @@ func (r *ImportReport) Record(results ...ItemResult) {
 	}
 }
 
+// ImportStats counts a report's items per kind.
+type ImportStats struct {
+	Added     int `json:"added"`
+	Updated   int `json:"updated"`
+	Pending   int `json:"pending"`
+	Skipped   int `json:"skipped"`
+	Failed    int `json:"failed"`
+	Missing   int `json:"missing"`
+	Unchanged int `json:"unchanged"`
+}
+
+func (r *ImportReport) Stats() ImportStats {
+	return ImportStats{
+		Added:     len(r.Added),
+		Updated:   len(r.Updated),
+		Pending:   len(r.Pending),
+		Skipped:   len(r.Skipped),
+		Failed:    len(r.Failed),
+		Missing:   len(r.Missing),
+		Unchanged: r.Unchanged,
+	}
+}
+
 // Finish marks the report ended; err is the run's own failure, if any. Only
 // err's user-facing reason is stored, so the caller logs err itself.
 func (r *ImportReport) Finish(outcome Outcome, err error) {

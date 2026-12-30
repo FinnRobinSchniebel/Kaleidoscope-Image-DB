@@ -40,12 +40,13 @@ export interface ImportStats {
     unchanged: number
 }
 
+// note: the API sends neither id nor total
 export interface LiveImport {
     id: string
     kind: "sync" | "zip"
     origin: string
     started: string
-    total: number // the backend doesn't send a total yet
+    total: number
     stats: ImportStats
 }
 

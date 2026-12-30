@@ -4,6 +4,7 @@ import (
 	"Kaleidoscopedb/Backend/KaleidoscopeBackend/imageset"
 	"Kaleidoscopedb/Backend/KaleidoscopeBackend/notification"
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"runtime/debug"
@@ -17,15 +18,16 @@ import (
 // CREATING A SERVICE
 // This is important information on how to design a service (like the pixiv service) and what needs to be implemented for it to work with the schedulers
 // 1. each service must implement the Service provider interface functions
-// 2. Sync must call done(err) exactly once when the sync finishes (nil) or fails (the error) to allow for a new sync to start for the user and to publish its report. Failure to do so will result in the user being unable to sync again until a server restart
+// 2. Queue all work as tasks, with the ctx you were given, before the current one returns: a sync ends by itself once its Sync call and all of its tasks have returned. Return an error when the sync can't go on; it's marked failed, and tasks already queued still run
 // 3. Each task returns the results of what it did; the scheduler records them in the sync's report
 // 4. Rotation membership (AddUser/RemoveUser), periodic scheduling, and the active-sync guard are all managed centrally by the Scheduler (see RestoreAllSchedules, fireCredentialHook, fireSyncSettingsHook, RemoveService), which schedules jobs using the provider's own Sync method. OnCredentialsUpdated/OnCredentialsRemoved only need to handle service-specific state, e.g. invalidating a cached session. A service counts as connected only while at least one credential field is stored (connectedFilter); a disconnect deletes the credentials and keeps the sync data.
 // 5. Each task gets a ctx: pass it to every imageset call and download, and never take imageset locks yourself. A busy library lock pauses the task while the scheduler serves other users, and removing the service cancels it. A task may call imageset.Pause(ctx) to yield on its own.
 
 // Task is a unit of work submitted to the scheduler by a service integration.
-// It returns what it did, for the sync's report; an error is only logged. ctx is
-// cancelled when the user's service is removed or the scheduler stops; pass it to
-// every imageset call and download, so the task can pause on a busy lock or stop.
+// It returns what it did, for the sync's report; an error marks the sync failed.
+// ctx is cancelled when the user's service is removed or the scheduler stops; pass
+// it to every imageset call and download, so the task can pause on a busy lock or
+// stop, and to Enqueue.
 type Task func(ctx context.Context) ([]notification.ItemResult, error)
 
 // publishReport stores a finished sync report; a variable so tests can record
@@ -63,8 +65,8 @@ type taskEvent struct {
 // SyncFunc type is used to pass ServiceProvider.Sync(...) function between functions.
 // Warning: This function should not be called outside the manager_services and periodic scheduler!
 // Calling it for a service will begin the sync process for a service.
-// When a sync concludes or fails it MUST call done exactly once, with nil or the failure.
-type SyncFunc func(userId string, done func(error)) error
+// ctx is cancelled like a Task's.
+type SyncFunc func(ctx context.Context, userId string) error
 
 // ServiceConfig defines the rate-limiting behaviour for a single API service.
 type ServiceConfig struct {
@@ -90,69 +92,77 @@ type queuedTask struct {
 	run      *taskRun //set on an unpause entry: resume this paused run instead of starting task
 }
 
-// syncProgress is the in-memory report of one running sync. Results arrive on
-// the service's scheduler goroutine while RemoveService can end the sync from
-// an HTTP goroutine, so every field is guarded by mu. Once published, the
-// report is never changed again.
+// syncProgress is the in-memory report of one running sync. Tasks finish on the
+// service's scheduler goroutine while Sync and RemoveUser count from others, so
+// every field is guarded by mu. Once unfinished is 0, the report is never changed
+// again.
 type syncProgress struct {
-	mu        sync.Mutex
-	report    *notification.ImportReport
-	executing bool //one of this sync's tasks is running or paused right now
-	published bool
+	mu         sync.Mutex
+	report     *notification.ImportReport
+	unfinished int   //the Sync call and every queued, running or paused task
+	err        error //what Sync and the tasks returned, joined
 }
 
+// newSyncProgress returns a sync whose Sync call is already counted.
 func newSyncProgress(serviceName string) *syncProgress {
-	return &syncProgress{report: notification.NewImportReport(serviceName)}
+	return &syncProgress{report: notification.NewImportReport(serviceName), unfinished: 1}
 }
 
-func (p *syncProgress) taskStarted() {
-	p.mu.Lock()
-	p.executing = true
-	p.mu.Unlock()
-}
+// addTask counts a task in. It returns false once the sync has ended.
+func (p *syncProgress) addTask() bool {
 
-// taskFinished adds a task's results and reports whether the sync ended while
-// the task ran, so the report now needs publishing.
-func (p *syncProgress) taskFinished(results []notification.ItemResult) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.executing = false
-	if p.published {
+	if p.unfinished == 0 {
 		return false
 	}
+	p.unfinished++
+	return true
+}
+
+// finishTask counts one task, or the Sync call, out and records what it did.
+// The last one finishes the report and gets true: its caller must then call
+// completeSync. ctx is the user's context; a cancelled one means the sync was
+// cancelled, whatever its tasks returned.
+func (p *syncProgress) finishTask(ctx context.Context, results []notification.ItemResult, err error) bool {
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.report.Record(results...)
-	if p.report.Finished.IsZero() {
+	p.err = errors.Join(p.err, err)
+	p.unfinished--
+	if p.unfinished != 0 {
 		return false
 	}
-	p.published = true
+
+	switch {
+	case ctx.Err() != nil:
+		p.report.Finish(notification.OutcomeCancelled, notification.ErrSyncCancelled)
+	case p.err != nil:
+		p.report.Finish(notification.OutcomeFailed, p.err)
+	default:
+		p.report.Finish(notification.OutcomeCompleted, nil)
+	}
 	return true
 }
 
-// end finishes the report, first call only, and reports whether it can be
-// published now. While a task is executing, taskFinished publishes it instead.
-func (p *syncProgress) end(outcome notification.Outcome, err error) bool {
+// liveImport returns the sync as it stands now.
+func (p *syncProgress) liveImport() notification.LiveImport {
+
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.report.Finished.IsZero() {
-		return false
-	}
-	p.report.Finish(outcome, err)
-	if p.executing {
-		return false
-	}
-	p.published = true
-	return true
+	return notification.LiveImport{Kind: notification.LiveImportSync, Origin: p.report.Origin, Started: p.report.Started, Stats: p.report.Stats()}
 }
 
 type serviceScheduler struct {
-	name    string
-	config  ServiceConfig
-	users   []*userEntry
-	byUser  map[string]*userEntry
-	mu      sync.Mutex
-	lastRun time.Time
-	stop    chan struct{}
-	baseCtx context.Context //parent of every user context; cancelled by Stop
+	name      string
+	config    ServiceConfig
+	scheduler *Scheduler
+	users     []*userEntry
+	byUser    map[string]*userEntry
+	mu        sync.Mutex
+	lastRun   time.Time
+	stop      chan struct{}
 }
 
 // ServiceProvider is implemented by every external service integration.
@@ -163,7 +173,7 @@ type ServiceProvider interface {
 	TestCredentials(userId string, creds ExternalApiKeys) error // This function checks if the credentials are valid and the service can be reached
 	OnCredentialsUpdated(userId string, creds ExternalApiKeys)  //handles service-specific cleanup when a credential is changed, e.g. invalidating a cached session. Rescheduling the periodic sync is handled centrally by the Scheduler after this returns.
 	OnCredentialsRemoved(userId string)                         //handles service-specific cleanup when credentials are removed, e.g. invalidating a cached session. Cancelling the periodic sync and clearing the active-sync guard is handled centrally by RemoveService.
-	Sync(userId string, done func(error)) error                 //starts the sync process of the service. Its return is not tied to the completion of the sync. done MUST be called once whenever a sync completes (nil) or fails (the error).
+	Sync(ctx context.Context, userId string) error              //starts the sync process of the service. Its return is not tied to the completion of the sync, which ends once every task it queued has finished.
 }
 
 // Scheduler coordinates task execution across multiple services and users,
@@ -282,11 +292,11 @@ func (s *Scheduler) RegisterService(name string, cfg ServiceConfig) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.services[name] = &serviceScheduler{
-		name:    name,
-		config:  cfg,
-		byUser:  make(map[string]*userEntry),
-		stop:    make(chan struct{}),
-		baseCtx: s.baseCtx,
+		name:      name,
+		config:    cfg,
+		scheduler: s,
+		byUser:    make(map[string]*userEntry),
+		stop:      make(chan struct{}),
 	}
 	fmt.Printf("Services: A new service \"%s\" has been Registered by the service schedule. Delay: %s, QpT: %d", name, cfg.Delay, cfg.QueriesPerTurn)
 }
@@ -327,9 +337,7 @@ func (s *Scheduler) IsUserRegistered(serviceName, userId string) bool {
 	if !ok {
 		return false
 	}
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
-	_, exists := ss.byUser[userId]
+	_, exists := ss.findUser(userId)
 	return exists
 }
 
@@ -346,8 +354,8 @@ func (s *Scheduler) RegisteredServiceNames() []string {
 }
 
 // RemoveUser removes a user from a service's rotation and discards their queued
-// tasks. Cancelling the user's context wakes their paused tasks, which stop
-// without writing; each dropped unpause entry is finished in its sync report.
+// tasks, each of which is finished in its sync. Cancelling the user's context
+// wakes their paused tasks, which stop without writing.
 func (s *Scheduler) RemoveUser(serviceName, userId string) error {
 	ss, ok := s.service(serviceName)
 	if !ok {
@@ -364,9 +372,10 @@ func (s *Scheduler) RemoveUser(serviceName, userId string) error {
 	if i := slices.Index(ss.users, u); i >= 0 {
 		ss.users = slices.Delete(ss.users, i, i+1)
 	}
-	ss.mu.Unlock()
 
+	//under ss.mu, so a task that finds its user gone also finds its context cancelled
 	u.cancel()
+	ss.mu.Unlock()
 
 	//u.mu alone: it can be held for a while by WithUserLock, and ss.mu must not wait on it
 	u.mu.Lock()
@@ -375,10 +384,8 @@ func (s *Scheduler) RemoveUser(serviceName, userId string) error {
 	u.mu.Unlock()
 
 	for _, entry := range dropped {
-		if entry.run != nil && entry.progress != nil && entry.progress.taskFinished(nil) {
-			if err := publishReport(userId, entry.progress.report); err != nil {
-				fmt.Printf("ERROR: Services: publishing sync report for user %s: %v\n", userId, err)
-			}
+		if entry.progress != nil && entry.progress.finishTask(u.ctx, nil, nil) {
+			s.completeSync(serviceName, userId, entry.progress)
 		}
 	}
 
@@ -391,18 +398,17 @@ func (s *Scheduler) RemoveUser(serviceName, userId string) error {
 // — this deliberately does not create a rotation entry on demand, so that a
 // task chain continuing after RemoveUser has run (e.g. mid-sync credential
 // removal) fails here instead of silently resurrecting the user into
-// rotation. Callers should treat a failure here as "stop chaining" and route
-// it through their normal done()/error handling. The task's results go to the
-// user's sync that is active now, even if a cancel and re-add follow.
-func (s *Scheduler) Enqueue(serviceName, userId string, task Task) error {
+// rotation. ctx is the context the caller was given: it fails here once
+// cancelled, so a task that outlived a disconnect can't queue into the user's
+// next sync. Callers should treat a failure here as "stop chaining" and return
+// it. The task joins the user's active sync, unless that has already ended.
+func (s *Scheduler) Enqueue(ctx context.Context, serviceName, userId string, task Task) error {
 	ss, ok := s.service(serviceName)
 	if !ok {
 		return fmt.Errorf("service %q not registered", serviceName)
 	}
 
-	ss.mu.Lock()
-	u, exists := ss.byUser[userId]
-	ss.mu.Unlock()
+	u, exists := ss.findUser(userId)
 	if !exists {
 		return fmt.Errorf("user %s is not registered for service %q", userId, serviceName)
 	}
@@ -412,9 +418,17 @@ func (s *Scheduler) Enqueue(serviceName, userId string, task Task) error {
 		progress = active.(*syncProgress)
 	}
 
+	//checked under u.mu: RemoveUser cancels first and then takes u.mu, so a task let in here is still dropped by it
 	u.mu.Lock()
+	defer u.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("queueing a %s task for user %s: %w", serviceName, userId, err)
+	}
+
+	if progress != nil && !progress.addTask() {
+		return fmt.Errorf("queueing a %s task for user %s: the sync has already ended", serviceName, userId)
+	}
 	u.tasks = append(u.tasks, queuedTask{task: task, progress: progress})
-	u.mu.Unlock()
 	return nil
 }
 
@@ -432,9 +446,7 @@ func (s *Scheduler) WithUserLock(serviceName, userId string, fn func() error) er
 		return fmt.Errorf("service %q not registered", serviceName)
 	}
 
-	ss.mu.Lock()
-	u, exists := ss.byUser[userId]
-	ss.mu.Unlock()
+	u, exists := ss.findUser(userId)
 	if !exists {
 		return fmt.Errorf("user %s is not registered for service %q", userId, serviceName)
 	}
@@ -558,12 +570,17 @@ func (s *Scheduler) SyncUser(serviceName, userId string) error {
 // runSync launches sync for userId on serviceName: it rejects a user who isn't
 // registered (ErrServiceNotConnected) before writing anything, guards against
 // a second concurrent run for the same service+user, stamps LastSynced, and
-// logs the launch as kind ("manual" or "periodic"). sync owns the guard from
-// here on — it must call the done callback it receives exactly once, on every
-// return path, once the run has truly finished (see SyncFunc).
-func (s *Scheduler) runSync(serviceName, userId, kind string, sync SyncFunc) error {
+// logs the launch as kind ("manual" or "periodic"). The guard is held until the
+// sync call and every task it led to have finished (see completeSync).
+func (s *Scheduler) runSync(serviceName, userId, kind string, sync SyncFunc) (err error) {
 
-	if !s.IsUserRegistered(serviceName, userId) {
+	ss, ok := s.service(serviceName)
+	if !ok {
+		return fmt.Errorf("service %q not registered", serviceName)
+	}
+
+	user, registered := ss.findUser(userId)
+	if !registered {
 		return fmt.Errorf("%w: %q", ErrServiceNotConnected, serviceName)
 	}
 
@@ -571,45 +588,43 @@ func (s *Scheduler) runSync(serviceName, userId, kind string, sync SyncFunc) err
 	if _, alreadyRunning := s.activeSyncs.LoadOrStore(syncKey(serviceName, userId), progress); alreadyRunning {
 		return fmt.Errorf("%w: %s sync for user %s", ErrSyncInProgress, serviceName, userId)
 	}
-	done := func(err error) { s.completeSync(serviceName, userId, progress, err) }
+
+	returned := false
+	defer func() {
+
+		//err is still nil during a panic, which would count as completed
+		if !returned {
+			err = errors.New("the sync panicked while starting")
+		}
+
+		if err != nil {
+			fmt.Printf("ERROR: Services: starting the %s sync for user %s: %v\n", serviceName, userId, err)
+		}
+
+		if progress.finishTask(user.ctx, nil, err) {
+			s.completeSync(serviceName, userId, progress)
+		}
+	}()
 
 	if err := SetServiceLastSynced(userId, serviceName, time.Now()); err != nil {
 		fmt.Printf("ERROR: Services: failed to record last synced for user: %s, service: %s: %v", userId, serviceName, err)
 	}
 	fmt.Printf("Running  [%s] sync: User : %s  Service : %s\n", kind, userId, serviceName)
 
-	return sync(userId, done)
+	err = sync(user.ctx, userId)
+	returned = true
+	return err
 }
 
-// completeSync is a sync's done callback. It ends the report as completed, or
-// failed when err is set (logged here, since the report keeps only its reason),
-// then releases the guard only if it still holds this sync, so a stale sync's
-// done can't end a newer one.
-func (s *Scheduler) completeSync(serviceName, userId string, progress *syncProgress, err error) {
-	outcome := notification.OutcomeCompleted
-	if err != nil {
-		outcome = notification.OutcomeFailed
-		fmt.Printf("ERROR: Services: %s sync for user %s failed: %v\n", serviceName, userId, err)
-	}
-	endSync(userId, progress, outcome, err)
-	s.activeSyncs.CompareAndDelete(syncKey(serviceName, userId), progress)
-}
+// completeSync ends a sync whose last task has finished: it publishes the report,
+// then releases the guard, so the sync counts as running until its report is
+// stored. Called once per sync, by whoever got true from finishTask. The guard is
+// released only if it still holds this sync, since a disconnect frees it early
+// and a newer sync may have started.
+func (s *Scheduler) completeSync(serviceName, userId string, progress *syncProgress) {
 
-// cancelSync ends the user's active sync as cancelled without releasing its
-// guard. Its report is published now, or once its executing task finishes.
-func (s *Scheduler) cancelSync(serviceName, userId string) {
-	if active, ok := s.activeSyncs.Load(syncKey(serviceName, userId)); ok {
-		endSync(userId, active.(*syncProgress), notification.OutcomeCancelled, nil)
-	}
-}
-
-// endSync ends progress's report and publishes it, unless one of its tasks is
-// still executing or paused; the run loop, or RemoveUser for a paused task it
-// drops, publishes it once that task finishes.
-func endSync(userId string, progress *syncProgress, outcome notification.Outcome, err error) {
-	if !progress.end(outcome, err) {
-		return
-	}
+	defer s.activeSyncs.CompareAndDelete(syncKey(serviceName, userId), progress)
+	fmt.Printf("Services: %s sync for user %s ended: %s\n", serviceName, userId, progress.report.Outcome)
 	if err := publishReport(userId, progress.report); err != nil {
 		fmt.Printf("ERROR: Services: publishing sync report for user %s: %v\n", userId, err)
 	}
@@ -621,9 +636,25 @@ func (s *Scheduler) IsSyncing(serviceName, userId string) bool {
 	return syncing
 }
 
-// clearActiveSync forcibly releases the active-sync guard for a user+service,
-// e.g. when their credentials are removed mid-sync and no further completion
-// callback should be expected.
+// ListLiveImports returns userId's running syncs, one per service at most, in no
+// particular order.
+func (s *Scheduler) ListLiveImports(userId string) []notification.LiveImport {
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var live []notification.LiveImport
+	for name := range s.services {
+
+		if active, ok := s.activeSyncs.Load(syncKey(name, userId)); ok {
+			live = append(live, active.(*syncProgress).liveImport())
+		}
+	}
+	return live
+}
+
+// clearActiveSync forcibly releases the active-sync guard for a user+service
+// whose credentials were removed, so a reconnected user can sync at once even
+// while the cancelled sync's last task is still finishing.
 func (s *Scheduler) clearActiveSync(serviceName, userId string) {
 	s.activeSyncs.Delete(syncKey(serviceName, userId))
 }
@@ -678,8 +709,7 @@ func (s *Scheduler) AddService(serviceName, userId string, creds ExternalApiKeys
 	return nil
 }
 
-// RemoveService cleans up a user's service. A running sync is cancelled first,
-// before RemoveUser drops its queued tasks, so it reports as cancelled. The
+// RemoveService cleans up a user's service. RemoveUser cancels a running sync. The
 // active-sync guard is cleared last, deliberately: clearing it before
 // credentials are removed would let a new SyncUser call slip through while
 // reading now-stale credentials. Takes the same registration lock as
@@ -696,7 +726,6 @@ func (s *Scheduler) RemoveService(serviceName, userId string) error {
 	lock.Lock()
 	defer lock.Unlock()
 
-	s.cancelSync(serviceName, userId)
 	p.OnCredentialsRemoved(userId)
 	s.CancelPeriodic(serviceName, userId)
 	wasRegistered := s.IsUserRegistered(serviceName, userId)
@@ -763,6 +792,15 @@ func (s *Scheduler) finishRegistrationChangeInBackground(serviceName, userId str
 	}()
 }
 
+// findUser returns userId's entry in ss, if they're in the rotation.
+func (ss *serviceScheduler) findUser(userId string) (*userEntry, bool) {
+
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	u, exists := ss.byUser[userId]
+	return u, exists
+}
+
 // ensureUser returns the userEntry for userId within ss, creating it and
 // adding it to the rotation if it doesn't already exist. The bool reports
 // whether the entry was newly created.
@@ -772,7 +810,7 @@ func (ss *serviceScheduler) ensureUser(userId string) (*userEntry, bool) {
 	if u, exists := ss.byUser[userId]; exists {
 		return u, false
 	}
-	ctx, cancel := context.WithCancel(ss.baseCtx)
+	ctx, cancel := context.WithCancel(ss.scheduler.baseCtx)
 	u := &userEntry{userId: userId, ctx: ctx, cancel: cancel}
 	ss.users = append(ss.users, u)
 	ss.byUser[userId] = u
@@ -809,8 +847,8 @@ func (run *taskRun) pauseTask(_ context.Context) error {
 
 // startTask runs entry's task on its own goroutine, with a context that carries
 // pauseTask and is cancelled with user. The goroutine always sends exactly one
-// final event; a panic is logged and becomes a failed item instead of crashing
-// the backend.
+// final event; a panic is logged and becomes a failed item and the task's error
+// instead of crashing the backend.
 func (ss *serviceScheduler) startTask(user *userEntry, entry queuedTask) *taskRun {
 
 	run := &taskRun{
@@ -884,7 +922,7 @@ func (run *taskRun) awaitFinalEvent() taskEvent {
 
 // run is the service's loop: one entry at a time, it waits out Delay, starts the
 // task or resumes a paused one, and waits until it pauses or finishes. A pause
-// ends the user's turn; a finished task is recorded in its sync report.
+// ends the user's turn; a finished task is recorded in its sync, which it may end.
 func (ss *serviceScheduler) run() {
 	for {
 		select {
@@ -905,12 +943,7 @@ func (ss *serviceScheduler) run() {
 
 		var event taskEvent
 		if run := next.run; run == nil {
-
-			if next.progress != nil {
-				next.progress.taskStarted()
-			}
 			event = <-ss.startTask(user, next).events
-
 		} else {
 
 			select {
@@ -932,10 +965,8 @@ func (ss *serviceScheduler) run() {
 			fmt.Printf("ERROR: Services: task failed for user %s: %v\n", user.userId, event.err)
 		}
 
-		if next.progress != nil && next.progress.taskFinished(event.results) {
-			if err := publishReport(user.userId, next.progress.report); err != nil {
-				fmt.Printf("ERROR: Services: publishing sync report for user %s: %v\n", user.userId, err)
-			}
+		if next.progress != nil && next.progress.finishTask(user.ctx, event.results, event.err) {
+			ss.scheduler.completeSync(ss.name, user.userId, next.progress)
 		}
 	}
 }

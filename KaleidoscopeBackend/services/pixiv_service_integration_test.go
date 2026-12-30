@@ -266,7 +266,7 @@ func TestProcessBookmarkItemsQueuesImageChecks(t *testing.T) {
 	})
 
 	var queued []Task
-	enqueuePixivWorkTask = func(_ string, task Task) error {
+	enqueuePixivWorkTask = func(_ context.Context, _ string, task Task) error {
 		queued = append(queued, task)
 		return nil
 	}
@@ -349,7 +349,7 @@ func TestProcessBookmarkItemsQueuesImageChecks(t *testing.T) {
 		t.Errorf("work 1's copy: LastChecked %v, want it left for the check to stamp", got)
 	}
 
-	enqueuePixivWorkTask = func(string, Task) error { return errors.New("not in the rotation") }
+	enqueuePixivWorkTask = func(context.Context, string, Task) error { return errors.New("not in the rotation") }
 	items = processBookmarkItems(context.Background(), user, []pixivmodel.Illust{listed(1)}, false)
 	if len(items) != 1 || items[0].Kind != notification.ItemFailed || items[0].Ref != "1" || items[0].Reason != notification.ErrSyncStopped.Error() {
 		t.Errorf("failed queue: %+v, want one failed item for work 1 with the stopped reason", items)
@@ -409,7 +409,7 @@ func TestCheckPixivSourceImages(t *testing.T) {
 	}
 
 	var queued Task
-	enqueuePixivWorkTask = func(_ string, task Task) error {
+	enqueuePixivWorkTask = func(_ context.Context, _ string, task Task) error {
 		queued = task
 		return nil
 	}
@@ -560,7 +560,7 @@ func TestCheckPixivSourceImages(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if err := enqueuePixivImageCheck(user, *il, false, found[sourceID]); err != nil {
+		if err := enqueuePixivImageCheck(ctx, user, *il, false, found[sourceID]); err != nil {
 			t.Fatal(err)
 		}
 
@@ -741,7 +741,7 @@ func TestSweepRunsAfterTheLastPage(t *testing.T) {
 	var queued []Task
 	var queueErr error
 	attempts := 0
-	enqueuePixivWorkTask = func(_ string, task Task) error {
+	enqueuePixivWorkTask = func(_ context.Context, _ string, task Task) error {
 
 		attempts++
 		if queueErr != nil {
@@ -759,35 +759,29 @@ func TestSweepRunsAfterTheLastPage(t *testing.T) {
 		return answer(id)
 	}
 
-	//DefaultScheduler has no Pixiv here, so done is called directly with ErrSyncStopped joined
-	var doneErr error
-	doneCalled := false
 	newSync := func() *pixivBookmarkSync {
-		queued, asked, attempts, doneErr, doneCalled = nil, nil, 0, nil, false
-		return &pixivBookmarkSync{userId: user, pixivUID: 1, done: func(err error) { doneErr, doneCalled = err, true }, listed: make(map[string]bool)}
+		queued, asked, attempts = nil, nil, 0
+		return &pixivBookmarkSync{userId: user, pixivUID: 1, listed: make(map[string]bool)}
 	}
 	ctx := context.Background()
 
 	//a) and b): one sync, its public listing then its private one
 	bookmarkSync := newSync()
 	page = []pixivmodel.Illust{listed(1)}
-	processBookmarkPage(ctx, bookmarkSync, pixiv.Public, 0)
-	if len(queued) != 0 {
-		t.Fatalf("a) the public listing's last page queued %d tasks, want none", len(queued))
+
+	//DefaultScheduler has no Pixiv here, so queueing the private listing's first page fails
+	items, err := processBookmarkPage(ctx, bookmarkSync, pixiv.Public, 0)
+	if len(queued) != 0 || len(items) != 1 || !errors.Is(err, notification.ErrSyncStopped) {
+		t.Fatalf("a) the public listing's last page queued %d tasks and returned %+v with %v, want none, work 1's item and the failed queue", len(queued), items, err)
 	}
 
-	page, doneCalled = []pixivmodel.Illust{listed(2)}, false
-	processBookmarkPage(ctx, bookmarkSync, pixiv.Private, 0)
-	if len(queued) != 1 || doneCalled {
-		t.Fatalf("b) %d tasks queued, done called %t; want only the sweep's first task, which ends the sync", len(queued), doneCalled)
+	page = []pixivmodel.Illust{listed(2)}
+	if _, err := processBookmarkPage(ctx, bookmarkSync, pixiv.Private, 0); len(queued) != 1 || err != nil {
+		t.Fatalf("b) %d tasks queued with %v; want only the sweep's first task", len(queued), err)
 	}
 
-	if items, _ := queued[0](ctx); len(items) != 0 || !slices.Equal(asked, []uint64{1}) || len(queued) != 3 {
-		t.Fatalf("b) the sweep's first task: items %+v, asked %v, %d tasks queued; want the known work 1 looked up and two lookups queued", items, asked, len(queued))
-	}
-
-	if !doneCalled || errors.Is(doneErr, notification.ErrLibraryAccess) || errors.Is(doneErr, notification.ErrServiceLookup) {
-		t.Errorf("b) done called %t with %v, want it called with no sweep failure", doneCalled, doneErr)
+	if items, err := queued[0](ctx); err != nil || len(items) != 0 || !slices.Equal(asked, []uint64{1}) || len(queued) != 3 {
+		t.Fatalf("b) the sweep's first task: items %+v, error %v, asked %v, %d tasks queued; want the known work 1 looked up and two lookups queued", items, err, asked, len(queued))
 	}
 
 	answer = func(uint64) (*pixivmodel.Illust, error) {
@@ -795,8 +789,8 @@ func TestSweepRunsAfterTheLastPage(t *testing.T) {
 	}
 	for _, task := range queued[1:] {
 
-		if items, _ := task(ctx); len(items) != 1 || items[0].Kind != notification.ItemFailed {
-			t.Errorf("b) lookup: %+v, want one failed item", items)
+		if items, err := task(ctx); err != nil || len(items) != 1 || items[0].Kind != notification.ItemFailed {
+			t.Errorf("b) lookup: %+v with %v, want one failed item and no error", items, err)
 		}
 	}
 
@@ -813,10 +807,10 @@ func TestSweepRunsAfterTheLastPage(t *testing.T) {
 	//c) the private listing fails to load
 	answer = found
 	bookmarkSync, listErr = newSync(), errors.New("listing failed")
-	processBookmarkPage(ctx, bookmarkSync, pixiv.Private, 0)
+	_, err = processBookmarkPage(ctx, bookmarkSync, pixiv.Private, 0)
 	listErr = nil
-	if len(queued) != 0 || !errors.Is(doneErr, notification.ErrServiceRequest) {
-		t.Errorf("c) %d tasks queued, done with %v; want none and the listing's reason", len(queued), doneErr)
+	if len(queued) != 0 || !errors.Is(err, notification.ErrServiceRequest) {
+		t.Errorf("c) %d tasks queued, error %v; want none and the listing's reason", len(queued), err)
 	}
 
 	//d) no visible work listed: an empty listing, then only a placeholder
@@ -826,9 +820,8 @@ func TestSweepRunsAfterTheLastPage(t *testing.T) {
 	} {
 
 		bookmarkSync, page = newSync(), listing
-		processBookmarkPage(ctx, bookmarkSync, pixiv.Private, 0)
-		if len(queued) != 0 || !doneCalled || errors.Is(doneErr, notification.ErrLibraryAccess) {
-			t.Errorf("d) listing %+v: %d tasks queued, done called %t with %v; want no sweep and the sync ended", listing, len(queued), doneCalled, doneErr)
+		if _, err := processBookmarkPage(ctx, bookmarkSync, pixiv.Private, 0); len(queued) != 0 || err != nil {
+			t.Errorf("d) listing %+v: %d tasks queued with %v; want no sweep and no error", listing, len(queued), err)
 		}
 	}
 
@@ -842,41 +835,40 @@ func TestSweepRunsAfterTheLastPage(t *testing.T) {
 	sets := imageset.Collection
 	bookmarkSync, page = newSync(), []pixivmodel.Illust{listed(2)}
 	imageset.Collection = client.Database("unreachable").Collection("imagesets")
-	processBookmarkPage(ctx, bookmarkSync, pixiv.Private, 0)
+	_, err = processBookmarkPage(ctx, bookmarkSync, pixiv.Private, 0)
 	imageset.Collection = sets
-	if len(queued) != 0 || !errors.Is(doneErr, notification.ErrLibraryAccess) {
-		t.Errorf("e) %d tasks queued, done with %v; want none and the library reason", len(queued), doneErr)
+	if len(queued) != 0 || !errors.Is(err, notification.ErrLibraryAccess) {
+		t.Errorf("e) %d tasks queued, error %v; want none and the library reason", len(queued), err)
 	}
 
 	//f) a failed queue, for the sweep's first task and then for a lookup
 	notInRotation := errors.New("not in the rotation")
 	bookmarkSync, queueErr = newSync(), notInRotation
-	processBookmarkPage(ctx, bookmarkSync, pixiv.Private, 0)
+	_, err = processBookmarkPage(ctx, bookmarkSync, pixiv.Private, 0)
 	queueErr = nil
-	if attempts != 1 || len(queued) != 0 || !errors.Is(doneErr, notInRotation) {
-		t.Errorf("f) first task: %d attempts, %d queued, done with %v; want one failed attempt passed to done", attempts, len(queued), doneErr)
+	if attempts != 1 || len(queued) != 0 || !errors.Is(err, notInRotation) || !errors.Is(err, notification.ErrSyncStopped) {
+		t.Errorf("f) first task: %d attempts, %d queued, error %v; want one failed attempt returned as stopped", attempts, len(queued), err)
 	}
 
 	bookmarkSync = newSync()
-	processBookmarkPage(ctx, bookmarkSync, pixiv.Private, 0)
-	if len(queued) != 1 {
-		t.Fatalf("f) %d tasks queued, want the sweep's first task", len(queued))
+	if _, err := processBookmarkPage(ctx, bookmarkSync, pixiv.Private, 0); len(queued) != 1 || err != nil {
+		t.Fatalf("f) %d tasks queued with %v, want the sweep's first task", len(queued), err)
 	}
 
 	queueErr, attempts = notInRotation, 0
-	queued[0](ctx)
+	_, err = queued[0](ctx)
 	queueErr = nil
-	if attempts != 1 || !errors.Is(doneErr, notInRotation) {
-		t.Errorf("f) lookups: %d attempts, done with %v; want queueing stopped at the first failure, passed to done", attempts, doneErr)
+	if attempts != 1 || !errors.Is(err, notInRotation) || !errors.Is(err, notification.ErrSyncStopped) {
+		t.Errorf("f) lookups: %d attempts, error %v; want queueing stopped at the first failure, returned as stopped", attempts, err)
 	}
 
 	//g) the sync was stopped during the last page
 	stopped, cancel := context.WithCancel(context.Background())
 	cancel()
 	bookmarkSync = newSync()
-	processBookmarkPage(stopped, bookmarkSync, pixiv.Private, 0)
-	if len(queued) != 0 || !doneCalled || errors.Is(doneErr, notification.ErrLibraryAccess) {
-		t.Errorf("g) %d tasks queued, done called %t with %v; want none and the sync ended as stopped", len(queued), doneCalled, doneErr)
+	_, err = processBookmarkPage(stopped, bookmarkSync, pixiv.Private, 0)
+	if len(queued) != 0 || !errors.Is(err, notification.ErrSyncStopped) || errors.Is(err, notification.ErrLibraryAccess) {
+		t.Errorf("g) %d tasks queued, error %v; want none and the sync stopped", len(queued), err)
 	}
 
 	//h) the known work isn't returned
@@ -892,24 +884,109 @@ func TestSweepRunsAfterTheLastPage(t *testing.T) {
 	} {
 
 		bookmarkSync, answer = newSync(), found
-		processBookmarkPage(ctx, bookmarkSync, pixiv.Private, 0)
-		if len(queued) != 1 {
-			t.Fatalf("h) %s: %d tasks queued, want the sweep's first task", known.name, len(queued))
+		if _, err := processBookmarkPage(ctx, bookmarkSync, pixiv.Private, 0); len(queued) != 1 || err != nil {
+			t.Fatalf("h) %s: %d tasks queued with %v, want the sweep's first task", known.name, len(queued), err)
 		}
 
 		answer = known.answer
-		queued[0](ctx)
-		if len(queued) != 1 || !errors.Is(doneErr, notification.ErrServiceLookup) {
-			t.Errorf("h) %s: %d tasks queued, done with %v; want no lookup queued and the lookup reason", known.name, len(queued), doneErr)
+		if _, err := queued[0](ctx); len(queued) != 1 || !errors.Is(err, notification.ErrServiceLookup) {
+			t.Errorf("h) %s: %d tasks queued, error %v; want no lookup queued and the lookup reason", known.name, len(queued), err)
 		}
 	}
 
 	//i) every stored work was listed, so nothing is looked up
 	bookmarkSync, answer = newSync(), found
 	page = []pixivmodel.Illust{listed(1), listed(2), listed(3), listed(6)}
-	processBookmarkPage(ctx, bookmarkSync, pixiv.Private, 0)
-	if len(queued) != 0 || len(asked) != 0 || !doneCalled {
-		t.Errorf("i) %d tasks queued, asked %v, done called %t; want no task, no request and the sync ended", len(queued), asked, doneCalled)
+	if _, err := processBookmarkPage(ctx, bookmarkSync, pixiv.Private, 0); len(queued) != 0 || len(asked) != 0 || err != nil {
+		t.Errorf("i) %d tasks queued, asked %v, error %v; want no task, no request and no error", len(queued), asked, err)
+	}
+}
+
+// TestPixivSyncThroughTheScheduler runs whole syncs, from SyncUser to the
+// report, with Pixiv's listing and lookups answered here.
+func TestPixivSyncThroughTheScheduler(t *testing.T) {
+
+	useServicesTestDatabase(t)
+	const user = "pixiv-whole-sync-user"
+	oldScheduler, oldTagger, oldList, oldFetch := DefaultScheduler, imageset.Tagger, listPixivBookmarks, fetchPixivIllust
+	s := NewScheduler()
+	DefaultScheduler, imageset.Tagger = s, fakeTagger{}
+	pixivSessions.Store(user, &PixivSession{App: &pixiv.AppPixivAPI{}})
+	t.Cleanup(func() {
+		s.Stop()
+		DefaultScheduler, imageset.Tagger, listPixivBookmarks, fetchPixivIllust = oldScheduler, oldTagger, oldList, oldFetch
+		pixivSessions.Delete(user)
+	})
+
+	s.RegisterProvider(&PixivProvider{})
+	s.RegisterService(pixivServiceName, ServiceConfig{}) //without Pixiv's delay
+	if err := AddServiceCredentials(user, pixivServiceName, ExternalApiKeys{Key1: "k", UserName: "1"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.AddUser(pixivServiceName, user); err != nil {
+		t.Fatal(err)
+	}
+
+	//works 1 to 3 are stored; the listing returns 1 and 2, so the sweep looks up 3
+	created := time.Date(2026, 8, 27, 9, 12, 12, 0, time.UTC)
+	for _, sourceID := range []string{"1", "2", "3"} {
+
+		src := imageset.SourceInfo{Name: pixivServiceName, SourceID: sourceID, Title: "Art", Date: created}
+		if sourceID == "2" {
+			src.Tags = []imageset.SourceTag{{Default: pixivPrivatedTag}}
+		}
+		set := imageset.ImageSetMongo{ID: bson.NewObjectID(), KscopeUserId: user, Title: "Art", Sources: []imageset.SourceInfo{src}}
+		if _, err := imageset.Collection.InsertOne(context.Background(), set); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var privateErr error
+	listPixivBookmarks = func(_ *PixivSession, _ uint64, opts pixiv.UserBookmarksIllustOptions) ([]pixivmodel.Illust, int, error) {
+
+		if *opts.Restrict == pixiv.Private {
+			return []pixivmodel.Illust{{ID: 2, Visible: true, Title: "Art", CreateDate: created, PageCount: 1}}, 0, privateErr
+		}
+		return []pixivmodel.Illust{{ID: 1, Visible: true, Title: "Art", CreateDate: created, PageCount: 1}}, 0, nil
+	}
+	fetchPixivIllust = func(_ *PixivSession, id uint64) (*pixivmodel.Illust, error) {
+		if !s.IsSyncing(pixivServiceName, user) || countPublished(user) != 0 {
+			t.Errorf("the sync ended before the lookup of work %d", id)
+		}
+		return &pixivmodel.Illust{ID: id, Visible: true}, nil
+	}
+	s.Start()
+
+	runToEnd := func() *notification.ImportReport {
+
+		t.Helper()
+		resetPublished(user)
+		if err := s.SyncUser(pixivServiceName, user); err != nil {
+			t.Fatal(err)
+		}
+		waitUntil(t, func() bool { return !s.IsSyncing(pixivServiceName, user) }, "the sync to end")
+		if n := countPublished(user); n != 1 {
+			t.Fatalf("%d reports published, want one", n)
+		}
+		return lastPublished(user)
+	}
+
+	//a page that fails ends the sync, and the page before it still counts
+	privateErr = errors.New("listing failed")
+	if report := runToEnd(); report.Outcome != notification.OutcomeFailed || report.Error != notification.ErrServiceRequest.Error() || report.Unchanged != 1 || len(report.Updated) != 0 {
+		t.Errorf("failed page: %+v, want failed with the listing's reason, work 1 unchanged and no sweep", report)
+	}
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := SyncPixivBookmarks(cancelled, user); !errors.Is(err, notification.ErrSyncStopped) {
+		t.Errorf("a first page that can't be queued returned %v, want %v", err, notification.ErrSyncStopped)
+	}
+
+	privateErr = nil
+	if report := runToEnd(); report.Outcome != notification.OutcomeCompleted || report.Error != "" || report.Unchanged != 2 || len(report.Updated) != 1 || report.Updated[0].Ref != "3" {
+		t.Errorf("whole sync: %+v, want completed with works 1 and 2 unchanged and 3 updated by the sweep", report)
 	}
 }
 
